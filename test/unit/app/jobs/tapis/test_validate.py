@@ -11,11 +11,13 @@ is actually looking, rather than passing everything.
 
 import pytest
 
+from galaxy.jobs.runners.tapis import render_tapis_request
 from galaxy.jobs.runners.util.tapis.validate import (
     assert_valid,
     schema_version,
     validate_submit_request,
 )
+from .test_runner import _manifest
 
 
 def _minimal():
@@ -71,3 +73,36 @@ def test_assert_valid_raises_with_every_problem():
     body["nodeCount"] = "x"
     with pytest.raises(ValueError, match="does not match the Tapis v3 schema"):
         assert_valid(body, context="unit test")
+
+
+def test_the_request_we_actually_render_is_schema_valid():
+    """The real thing: render a request the way queue_job does and validate it."""
+    request = render_tapis_request(
+        _manifest(),
+        [{"sourceUrl": "tapis://store/d.dat", "targetPath": "inputs/d.dat"}],
+        app_id="galaxy-tapis-launcher",
+        app_version="1.0",
+        wrapper_remote_path="/scratch/u/7-0/staged/galaxy_7.sh",
+        job_name="galaxy-7-0",
+        tags=["galaxy-job:7", "galaxy-attempt:0"],
+        log_config={"stdoutFilename": "galaxy_7.o", "stderrFilename": "galaxy_7.e"},
+        scheduler_options=[{"name": "opt0", "arg": "--partition=normal"}],
+        resources={"nodeCount": 1, "coresPerNode": 8, "memoryMB": 16000, "maxMinutes": 120},
+    )
+    assert_valid(request, context="render_tapis_request")
+
+
+@pytest.mark.parametrize("job_type", ["BATCH", "FORK"])
+def test_both_job_types_render_schema_valid_requests(job_type):
+    request = render_tapis_request(
+        _manifest(),
+        [],
+        app_id="a",
+        app_version="1",
+        wrapper_remote_path="/w",
+        job_name="n",
+        tags=[],
+        log_config={},
+        job_type=job_type,
+    )
+    assert_valid(request, context=f"jobType={job_type}")
