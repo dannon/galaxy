@@ -10,7 +10,16 @@ import types
 import pytest
 
 from galaxy.jobs.mapper import JobMappingException
-from galaxy.jobs.runners.util.tapis.rules import tapis_or_local
+from galaxy.jobs.runners.util.tapis.rules.tapis import tapis_or_local
+from galaxy.util.submodules import import_submodules
+
+
+def test_rule_is_found_the_way_the_mapper_loads_rules_modules():
+    # A dynamic destination's rules_module is walked as a package and only its
+    # submodules are searched for the function (JobRunnerMapper), so the name
+    # the sample job_conf uses has to resolve that way.
+    modules = import_submodules("galaxy.jobs.runners.util.tapis.rules", ordered=True)
+    assert any(getattr(module, "tapis_or_local", None) for module in modules)
 
 
 def _tool(tool_id="cat1", tool_type="default", requires_python=False):
