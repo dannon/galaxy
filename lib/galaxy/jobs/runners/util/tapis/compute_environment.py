@@ -112,7 +112,7 @@ def remote_version_path(layout: RemoteLayout) -> str:
     return _remote_join(layout, layout.outputs_dir, VERSION_BASENAME)
 
 
-def _tapis_url(system_id: str, path: Any) -> str:
+def tapis_url(system_id: str, path: Any) -> str:
     """Build a ``tapis://<system>/<path>`` source URL for a fileInputs entry.
 
     The path is interpreted relative to the Tapis system's ``rootDir``. We embed
@@ -204,7 +204,7 @@ class TapisComputeEnvironment(ComputeEnvironment):
         staged = StagedFile(
             role=StagedFileRole.INPUT_DATASET,
             local_path=local_path,
-            tapis_source_url=_tapis_url(self._manifest.dataset_store_system_id, local_path),
+            tapis_source_url=tapis_url(self._manifest.dataset_store_system_id, local_path),
             remote_path=remote_input_path(self._layout, local_path),
             dataset_id=dataset_id,
             dataset_uuid=dataset_uuid,
@@ -226,7 +226,7 @@ class TapisComputeEnvironment(ComputeEnvironment):
             StagedFile(
                 role=StagedFileRole.INPUT_EXTRA_FILES,
                 local_path=str(local_extra),
-                tapis_source_url=_tapis_url(self._manifest.dataset_store_system_id, local_extra),
+                tapis_source_url=tapis_url(self._manifest.dataset_store_system_id, local_extra),
                 remote_path=remote_extra_path,
                 dataset_id=dataset_id,
                 dataset_uuid=dataset_uuid,
@@ -244,7 +244,7 @@ class TapisComputeEnvironment(ComputeEnvironment):
         staged = StagedFile(
             role=StagedFileRole.INPUT_METADATA,
             local_path=str(metadata_value),
-            tapis_source_url=_tapis_url(self._manifest.dataset_store_system_id, metadata_value),
+            tapis_source_url=tapis_url(self._manifest.dataset_store_system_id, metadata_value),
             remote_path=remote_input_metadata_path(self._layout, metadata_value),
             dataset_id=dataset_id,
             dataset_uuid=dataset_uuid,
@@ -269,7 +269,7 @@ class TapisComputeEnvironment(ComputeEnvironment):
             # Unstructured refs are Galaxy-local files uploaded per job (not user
             # datasets in the object store), so they source from the staging
             # system, not the dataset store.
-            tapis_source_url=_tapis_url(self._manifest.staging_system_id, path),
+            tapis_source_url=tapis_url(self._manifest.staging_system_id, path),
             remote_path=remote_unstructured_path(self._layout, path),
         )
         return self._manifest.add_staged_file(staged)

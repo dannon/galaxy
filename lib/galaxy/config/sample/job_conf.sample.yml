@@ -408,8 +408,9 @@ runners:
     exec_system_id: <execution system id>
     staging_system_id: <staging system id>
     dataset_store_system_id: <system id exposing Galaxy's object store>
-    # Per-job working root on the execution system.
-    remote_job_root_template: "galaxy/jobs/{galaxy_job_id}-{attempt}"
+    # Per-job working root: an absolute path on the execution host (systems are
+    # currently assumed to have rootDir: /).
+    remote_job_root_template: "/home/{tapis_username}/galaxy/jobs/{galaxy_job_id}-{attempt}"
     # BATCH submits through the execution system's scheduler; FORK runs directly on the host.
     job_type: BATCH
     # Prepare the job and write the manifest and rendered request without submitting.

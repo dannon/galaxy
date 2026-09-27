@@ -323,6 +323,14 @@ def test_build_remote_layout_from_template():
     assert layout.sep == "/"
 
 
+def test_relative_job_root_template_is_rejected():
+    # Layout paths are embedded verbatim in the command line, which runs after
+    # `cd working` -- a relative root would silently point every path (inputs,
+    # outputs, the exit code file) somewhere under the working directory.
+    with pytest.raises(ValueError, match="absolute"):
+        build_remote_layout("galaxy/jobs/{galaxy_job_id}-{attempt}", tapis_username="bob", galaxy_job_id=42, attempt=1)
+
+
 def test_normalize_scheduler_options_forms():
     assert _normalize_scheduler_options(None) is None
     assert _normalize_scheduler_options("") is None
@@ -647,6 +655,10 @@ def test_dry_run_writes_manifest_and_request_deriving_fileinputs(monkeypatch, tm
     # tool_script.sh is invoked from the staged input root, where
     # _seal_manifest stages it -- not from Galaxy's local job directory.
     assert build_command_kwargs["remote_command_params"] == {"script_directory": manifest.remote.input_root}
+
+    # Control files are sourced from the staging system at their staged path.
+    wrapper = next(sf for sf in manifest.staged_files if sf.role == StagedFileRole.WRAPPER)
+    assert wrapper.tapis_source_url == f"tapis://cwic-staging{wrapper.remote_path}"
 
 
 def test_wrapper_app_arg_name_matches_the_registered_app_definition():
