@@ -1,7 +1,7 @@
 """Dynamic destination rules for routing jobs to the Tapis runner.
 
-Point a dynamic destination at this module with ``rules_module`` (see the Tapis
-example in ``job_conf.sample.yml``). Two problems this solves that the runner
+Point a dynamic destination at the ``galaxy.jobs.runners.util.tapis.rules``
+package with ``rules_module`` (see the Tapis example in ``job_conf.sample.yml``). Two problems this solves that the runner
 itself cannot:
 
 1. **Routing, not failing.** Uploads (``__DATA_FETCH__``), collection-operation
