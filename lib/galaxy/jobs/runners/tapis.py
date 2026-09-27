@@ -45,6 +45,7 @@ from galaxy.jobs.runners.util.tapis.client import (
     TapisClient,
 )
 from galaxy.jobs.runners.util.tapis.compute_environment import (
+    tapis_url,
     TapisComputeEnvironment,
 )
 from galaxy.jobs.runners.util.tapis.job_state import (
@@ -164,6 +165,10 @@ def build_remote_layout(
         job_id=galaxy_job_id,
         attempt=attempt,
     ).rstrip("/")
+    if not root.startswith("/"):
+        raise ValueError(
+            f"remote_job_root_template must resolve to an absolute path on the execution system, got {root!r}"
+        )
     # Two siblings under the per-job root: staged/ (staged IN -- inputs, configs,
     # env files, wrapper; also execSystemExecDir) and job/ (execSystemOutputDir,
     # the archived tree -- only what the job produces). See RemoteLayout's
@@ -545,6 +550,9 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
         self.dataset_store_system_id = rp["dataset_store_system_id"]
         self.archive_system_id = rp["archive_system_id"] or rp["dataset_store_system_id"]
         self.remote_job_root_template = rp["remote_job_root_template"]
+        if self.remote_job_root_template:
+            # Fail at startup rather than on every job.
+            build_remote_layout(self.remote_job_root_template, tapis_username="u", galaxy_job_id=0, attempt=0)
         self.archive_dir_template = rp["archive_dir_template"]
         self.service_account = rp["service_username"]
         self._token_source_kind = rp["token_source"]
@@ -976,7 +984,7 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
             # stage_control_files honors this exact tapis_source_url.
             # TODO(root-dir): the staging system's rootDir may differ from the
             # exec system's; make the staging root configurable if so.
-            return f"tapis://{manifest.staging_system_id}{remote_control(local_path)}"
+            return tapis_url(manifest.staging_system_id, remote_control(local_path))
 
         # Wrapper (the appArgs target).
         wrapper_remote = manifest.add_staged_file(
