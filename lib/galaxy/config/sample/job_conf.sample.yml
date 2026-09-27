@@ -384,6 +384,39 @@ runners:
     # destination that does not set custom_vm_image itself. A destination still wins.
     #default_custom_vm_image: projects/<project>/global/images/<image>
 
+  # Experimental: submit jobs through the Tapis v3 Jobs API (https://tapis.readthedocs.io/),
+  # which runs them as the submitting user's own Tapis identity. Route to it with the
+  # tapis_dispatch environment below rather than making it the default.
+  tapis:
+    load: galaxy.jobs.runners.tapis:TapisJobRunner
+    tapis_base_url: https://<tenant>.tapis.io
+    tapis_tenant: <tenant>
+    # 'static' maps Galaxy users to Tapis tokens (development); 'oidc' reads and refreshes
+    # the user's token from Galaxy's OIDC login (requires enable_oidc).
+    token_source: static
+    # For 'static': a JSON file path or inline JSON of
+    # {"<user email>": {"tapis_username": "...", "access_token": "..."}}.
+    #token_map: /path/to/tapis_token_map.json
+    #oidc_provider: tapis
+    # Service identity used for monitoring, finishing and dataset grants.
+    service_client_id: <client id>
+    service_client_secret: <client secret>
+    service_username: <service username>
+    # The launcher app registered in the tenant (lib/galaxy/jobs/runners/util/tapis/app-definition.json).
+    generic_app_id: galaxy-tapis-launcher
+    generic_app_version: "0.1.0"
+    exec_system_id: <execution system id>
+    staging_system_id: <staging system id>
+    dataset_store_system_id: <system id exposing Galaxy's object store>
+    # Per-job working root on the execution system.
+    remote_job_root_template: "galaxy/jobs/{galaxy_job_id}-{attempt}"
+    # BATCH submits through the execution system's scheduler; FORK runs directly on the host.
+    job_type: BATCH
+    # Prepare the job and write the manifest and rendered request without submitting.
+    dry_run: true
+    # Real submission is off until explicitly enabled.
+    #experimental_live_submit: false
+
 
 # Job handler configuration - for a full discussion of job handlers, see the documentation at:
 #     https://docs.galaxyproject.org/en/latest/admin/scaling.html
@@ -903,6 +936,30 @@ execution:
       tpv_config_files:
         - https://gxy.io/tpv/db-latest.yml
         # - config/tpv_rules_local.yml
+    tapis_dispatch:
+      runner: dynamic
+      # Routes jobs to the Tapis environment below, or locally when they can't be staged
+      # (uploads, expression tools, tools needing Galaxy's Python environment). Refuses
+      # users with no linked Tapis identity before the job is queued. Use this rather than
+      # making tapis_env the default -- uploads sent to Tapis fail.
+      type: python
+      function: tapis_or_local
+      rules_module: galaxy.jobs.runners.util.tapis.rules
+      tapis_environment: tapis_env
+      local_environment: local
+      # Must match the OIDC provider users link their Tapis identity through.
+      tapis_provider: tapis
+    tapis_env:
+      runner: tapis
+      # Required: remote jobs write outputs into the job directory, never the object store.
+      outputs_to_working_directory: true
+      # Optional per-destination Tapis resources and scheduler options.
+      #nodeCount: 1
+      #coresPerNode: 4
+      #memoryMB: 8000
+      #maxMinutes: 60
+      #execSystemLogicalQueue: normal
+      #schedulerOptions: "--account=<allocation>"
 
     docker_dispatch:
       runner: dynamic
