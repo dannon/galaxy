@@ -1,0 +1,479 @@
+{
+  "$defs": {
+    "ArchiveModeEnum": {
+      "default": "ALWAYS",
+      "enum": [
+        "ALWAYS",
+        "SKIP_ON_FAIL",
+        "NEVER"
+      ],
+      "type": "string"
+    },
+    "IncludeExcludeFilter": {
+      "properties": {
+        "excludes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "includeLaunchFiles": {
+          "type": "boolean"
+        },
+        "includes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "JobArgSpec": {
+      "properties": {
+        "arg": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "include": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "JobFileInput": {
+      "properties": {
+        "autoMountLocal": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        },
+        "envKey": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "object"
+        },
+        "sourceUrl": {
+          "type": "string"
+        },
+        "targetPath": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "JobFileInputArray": {
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "envKey": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "object"
+        },
+        "sourceUrls": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "targetDir": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "JobParameterSet": {
+      "properties": {
+        "appArgs": {
+          "items": {
+            "$ref": "#/$defs/JobArgSpec"
+          },
+          "type": "array"
+        },
+        "archiveFilter": {
+          "$ref": "#/$defs/IncludeExcludeFilter"
+        },
+        "containerArgs": {
+          "items": {
+            "$ref": "#/$defs/JobArgSpec"
+          },
+          "type": "array"
+        },
+        "envVariables": {
+          "items": {
+            "$ref": "#/$defs/KeyValuePair"
+          },
+          "type": "array"
+        },
+        "logConfig": {
+          "$ref": "#/$defs/LogConfig"
+        },
+        "schedulerOptions": {
+          "items": {
+            "$ref": "#/$defs/JobArgSpec"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "KeyValuePair": {
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "include": {
+          "type": "boolean"
+        },
+        "key": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "object"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "LogConfig": {
+      "properties": {
+        "stderrFilename": {
+          "type": "string"
+        },
+        "stdoutFilename": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "NotifDeliveryTarget": {
+      "properties": {
+        "deliveryAddress": {
+          "type": "string"
+        },
+        "deliveryMethod": {
+          "enum": [
+            "WEBHOOK",
+            "EMAIL"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ReqSubmitJob": {
+      "properties": {
+        "appId": {
+          "type": "string"
+        },
+        "appVersion": {
+          "type": "string"
+        },
+        "archiveMode": {
+          "$ref": "#/$defs/ArchiveModeEnum"
+        },
+        "archiveOnAppError": {
+          "deprecated": true,
+          "type": "boolean"
+        },
+        "archiveSystemDir": {
+          "type": "string"
+        },
+        "archiveSystemId": {
+          "type": "string"
+        },
+        "cmdPrefix": {
+          "type": "string"
+        },
+        "coresPerNode": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "description": {
+          "type": "string"
+        },
+        "dtnSystemInputDir": {
+          "type": "string"
+        },
+        "dtnSystemOutputDir": {
+          "type": "string"
+        },
+        "dynamicExecSystem": {
+          "type": "boolean"
+        },
+        "execSystemConstraints": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "execSystemExecDir": {
+          "type": "string"
+        },
+        "execSystemId": {
+          "type": "string"
+        },
+        "execSystemInputDir": {
+          "type": "string"
+        },
+        "execSystemLogicalQueue": {
+          "type": "string"
+        },
+        "execSystemOutputDir": {
+          "type": "string"
+        },
+        "fileInputArrays": {
+          "items": {
+            "$ref": "#/$defs/JobFileInputArray"
+          },
+          "type": "array"
+        },
+        "fileInputs": {
+          "items": {
+            "$ref": "#/$defs/JobFileInput"
+          },
+          "type": "array"
+        },
+        "isMpi": {
+          "type": "boolean"
+        },
+        "jobType": {
+          "type": "string"
+        },
+        "maxMinutes": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "memoryMB": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "mpiCmd": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "nodeCount": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "notes": {
+          "type": "object"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "parameterSet": {
+          "$ref": "#/$defs/JobParameterSet"
+        },
+        "subscriptions": {
+          "items": {
+            "$ref": "#/$defs/ReqSubscribe"
+          },
+          "type": "array"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tenant": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "appId",
+        "appVersion",
+        "name"
+      ],
+      "type": "object"
+    },
+    "ReqSubscribe": {
+      "properties": {
+        "deliveryTargets": {
+          "items": {
+            "$ref": "#/$defs/NotifDeliveryTarget"
+          },
+          "type": "array"
+        },
+        "description": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "eventCategoryFilter": {
+          "enum": [
+            "JOB_NEW_STATUS",
+            "JOB_INPUT_TRANSACTION_ID",
+            "JOB_ARCHIVE_TRANSACTION_ID",
+            "JOB_SUBSCRIPTION",
+            "JOB_SHARE_EVENT",
+            "JOB_ERROR_MESSAGE",
+            "JOB_USER_EVENT",
+            "ALL"
+          ],
+          "type": "string"
+        },
+        "ttlminutes": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "VENDORED from the Tapis Jobs OpenAPI spec (tapis-project/openapi-jobs, JobsAPI.yaml, version 26Q1.0). Transitive closure of ReqSubmitJob only. Regenerate with scripts/refresh_tapis_schema.py.",
+  "properties": {
+    "appId": {
+      "type": "string"
+    },
+    "appVersion": {
+      "type": "string"
+    },
+    "archiveMode": {
+      "$ref": "#/$defs/ArchiveModeEnum"
+    },
+    "archiveOnAppError": {
+      "deprecated": true,
+      "type": "boolean"
+    },
+    "archiveSystemDir": {
+      "type": "string"
+    },
+    "archiveSystemId": {
+      "type": "string"
+    },
+    "cmdPrefix": {
+      "type": "string"
+    },
+    "coresPerNode": {
+      "format": "int32",
+      "type": "integer"
+    },
+    "description": {
+      "type": "string"
+    },
+    "dtnSystemInputDir": {
+      "type": "string"
+    },
+    "dtnSystemOutputDir": {
+      "type": "string"
+    },
+    "dynamicExecSystem": {
+      "type": "boolean"
+    },
+    "execSystemConstraints": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "execSystemExecDir": {
+      "type": "string"
+    },
+    "execSystemId": {
+      "type": "string"
+    },
+    "execSystemInputDir": {
+      "type": "string"
+    },
+    "execSystemLogicalQueue": {
+      "type": "string"
+    },
+    "execSystemOutputDir": {
+      "type": "string"
+    },
+    "fileInputArrays": {
+      "items": {
+        "$ref": "#/$defs/JobFileInputArray"
+      },
+      "type": "array"
+    },
+    "fileInputs": {
+      "items": {
+        "$ref": "#/$defs/JobFileInput"
+      },
+      "type": "array"
+    },
+    "isMpi": {
+      "type": "boolean"
+    },
+    "jobType": {
+      "type": "string"
+    },
+    "maxMinutes": {
+      "format": "int32",
+      "type": "integer"
+    },
+    "memoryMB": {
+      "format": "int32",
+      "type": "integer"
+    },
+    "mpiCmd": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "nodeCount": {
+      "format": "int32",
+      "type": "integer"
+    },
+    "notes": {
+      "type": "object"
+    },
+    "owner": {
+      "type": "string"
+    },
+    "parameterSet": {
+      "$ref": "#/$defs/JobParameterSet"
+    },
+    "subscriptions": {
+      "items": {
+        "$ref": "#/$defs/ReqSubscribe"
+      },
+      "type": "array"
+    },
+    "tags": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "tenant": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "appId",
+    "appVersion",
+    "name"
+  ],
+  "title": "Tapis v3 ReqSubmitJob",
+  "type": "object"
+}

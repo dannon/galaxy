@@ -1,0 +1,42 @@
+{
+  "id": "galaxy-generic-runner",
+  "version": "1.0",
+  "description": "Generic Galaxy ZIP-runtime launcher. Execs a Galaxy-authored job wrapper staged per job (optionally verifying its ed25519 signature). Galaxy owns the command line and container resolution; the runner overrides exec/archive dirs, fileInputs, appArgs, logConfig and resources per job from the manifest.",
+  "runtime": "ZIP",
+  "containerImage": "tapis://REPLACE_EXEC_SYSTEM/apps/galaxy-generic-runner/1.0/galaxy-generic-runner.zip",
+  "jobType": "BATCH",
+  "strictFileInputs": false,
+  "tags": ["galaxy", "galaxy-tapis-runner"],
+  "notes": {
+    "purpose": "One registered app serves every Galaxy tool; per-tool specifics live in the staged wrapper, not in Tapis.",
+    "signing": "Bake galaxy_wrapper_pub.pem into the ZIP to enable wrapper signature enforcement in tapisjob_app.sh; omit it for the accept-mode MVP posture.",
+    "override": "REPLACE_* placeholders are edited at registration time; the runner also sets execSystem*Dir, archiveSystemId/Dir, fileInputs, logConfig, execSystemLogicalQueue and resources per job so request values take precedence.",
+    "archiveScope": "Deliberately NO archiveFilter here or in the job request. App-level filter entries are MERGED with the request's and cannot be cleared by a job, and any non-empty filter degrades archiving from one whole-subtree transfer element to one element per file. Archive scope is instead structural: the runner puts execSystemInputDir/ExecDir in a staged/ sibling of execSystemOutputDir (job/), so staged datasets, config files, env-var files and credentials are never under the archived tree."
+  },
+  "jobAttributes": {
+    "description": "Galaxy job. execSystem*Dir, archiveSystemId/Dir, fileInputs, appArgs.wrapperPath, logConfig and resources are set per job by the runner from the manifest.",
+    "execSystemId": "REPLACE_EXEC_SYSTEM",
+    "archiveOnAppError": true,
+    "nodeCount": 1,
+    "coresPerNode": 1,
+    "memoryMB": 4096,
+    "maxMinutes": 60,
+    "fileInputs": [],
+    "parameterSet": {
+      "appArgs": [
+        {
+          "name": "wrapperPath",
+          "arg": "REPLACE_PER_JOB_absolute_remote_path_to_wrapper",
+          "description": "Absolute exec-system path to the staged Galaxy wrapper. Supplied per job by the runner (StagedFile role=wrapper).",
+          "inputMode": "REQUIRED"
+        }
+      ],
+      "schedulerOptions": [],
+      "envVariables": [],
+      "logConfig": {
+        "stdoutFilename": "galaxy.o",
+        "stderrFilename": "galaxy.e"
+      }
+    }
+  }
+}
