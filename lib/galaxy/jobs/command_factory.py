@@ -236,9 +236,10 @@ def __externalize_commands(
     #   doesn't need to mount the job directory (rw) and then eliminate this hack
     #   (or restrict to older Pulsar versions).
     #   https://github.com/galaxyproject/galaxy/pull/8449
-    for_pulsar = "pulsar_version" in remote_command_params
-    if for_pulsar:
-        commands = f"{shell} {join(remote_command_params['script_directory'], script_name)}"
+    # Keyed on script_directory rather than for_pulsar so non-Pulsar remote runners
+    # can relocate the script without inheriting Pulsar's metadata/ I/O layout.
+    if script_directory := remote_command_params.get("script_directory"):
+        commands = f"{shell} {join(script_directory, script_name)}"
     log.info(f"Built script [{local_container_script}] for tool command [{tool_commands}]")
     return commands
 

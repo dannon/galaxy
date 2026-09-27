@@ -95,6 +95,28 @@ class TestCommandFactory(TestCase):
         )
         self.__assert_tool_script_is(f"#!/bin/sh\n{dep_commands[0]}; {MOCK_COMMAND_LINE}")
 
+    def test_shell_commands_external_remote_script_directory(self):
+        self.job_wrapper.commands_in_new_shell = True
+        self.include_work_dir_outputs = False
+        remote_script_directory = "/remote/job/staged"
+        self._assert_command_is(
+            self._surround_command(f"{self.job_wrapper.shell} {remote_script_directory}/tool_script.sh"),
+            remote_command_params=dict(script_directory=remote_script_directory),
+        )
+        # The script is still written locally for the runner to stage.
+        self.__assert_tool_script_is(f"#!/bin/sh\n{MOCK_COMMAND_LINE}")
+
+    def test_shell_commands_external_for_pulsar(self):
+        self.job_wrapper.commands_in_new_shell = True
+        self.include_work_dir_outputs = False
+        remote_script_directory = "/pulsar/staging/1"
+        command = self.__command(
+            remote_command_params=dict(pulsar_version="0.15.0", script_directory=remote_script_directory)
+        )
+        assert f"{self.job_wrapper.shell} {remote_script_directory}/tool_script.sh" in command
+        assert "'../metadata/tool_stdout'" in command
+        assert "'../metadata/tool_stderr'" in command
+
     def test_remote_dependency_resolution(self):
         self.include_work_dir_outputs = False
         dep_commands = [". /opt/galaxy/tools/bowtie/default/env.sh"]
