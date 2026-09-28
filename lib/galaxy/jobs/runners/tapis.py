@@ -438,6 +438,18 @@ def plan_watch_action(payload: dict[str, Any] | None, *, already_running: bool) 
 # ---------------------------------------------------------------------------
 
 
+API_USER_ID = "${apiUserId}"
+
+
+class PerUserSystemError(RuntimeError):
+    """A system the job would use does not run as the submitting user.
+
+    Per-user separation rests on the execution and staging systems resolving
+    ``effectiveUserId`` to the caller. A static value runs every user's job as
+    one host account, so the runner refuses to submit rather than assume.
+    """
+
+
 class ReconcileUnavailable(RuntimeError):
     """We could not determine whether a prior submission for this job exists.
 
@@ -571,6 +583,9 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
         )
         self.stager = Stager(self.client, grant_policy=self.grant_policy)
 
+        # Systems confirmed to run as the caller; a system's effectiveUserId can't
+        # be changed after creation, so a positive answer never goes stale.
+        self._per_user_systems: set[str] = set()
         self._static_token_source = None
         if self._token_source_kind == "static":
             self._static_token_source = StaticMapTokenSource(
@@ -625,6 +640,25 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
         # TODO(oidc): confirm the exact attributes AuthnzManager needs.
         trans = _ProxyTrans(app=self.app, sa_session=self.sa_session, user=getattr(job, "user", None))
         return trans
+
+    def _require_per_user_systems(self, user_token: UserTapisToken) -> None:
+        """Refuse to submit unless the exec and staging systems run as the caller."""
+        for system_id in (self.exec_system_id, self.staging_system_id):
+            if not system_id or system_id in self._per_user_systems:
+                continue
+            try:
+                system = self.client.get_system(system_id, token=user_token.access_token)
+            except Exception as exc:
+                raise PerUserSystemError(
+                    f"could not confirm Tapis system {system_id!r} runs jobs as the submitting user: {exc}"
+                ) from exc
+            effective_user = system.get("effectiveUserId")
+            if effective_user != API_USER_ID:
+                raise PerUserSystemError(
+                    f"Tapis system {system_id!r} has effectiveUserId {effective_user!r}, not {API_USER_ID}; "
+                    "jobs would not run as the submitting user"
+                )
+            self._per_user_systems.add(system_id)
 
     def _service_token_obj(self) -> ServiceTapisToken:
         if self.service_token_source is None:
@@ -893,6 +927,19 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
                     "remoting is incomplete. Use dry_run to validate the manifest/"
                     "request, or set experimental_live_submit on the destination to iterate against "
                     "a live tenant."
+                )
+                self._release_grants_safe(manifest, job_wrapper)
+                return
+
+            # 11b) Nothing is staged or granted until Tapis confirms the job
+            #      will actually run as this user.
+            try:
+                self._require_per_user_systems(user_token)
+            except PerUserSystemError as exc:
+                log.error("(%s) %s", id_tag, exc)
+                job_wrapper.fail(
+                    "This Galaxy's Tapis destination is misconfigured and cannot run jobs under your "
+                    "TACC account. Please contact the Galaxy administrator."
                 )
                 self._release_grants_safe(manifest, job_wrapper)
                 return

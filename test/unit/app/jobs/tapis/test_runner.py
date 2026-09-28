@@ -30,6 +30,7 @@ from galaxy.jobs.runners.tapis import (
     _posix_join,
     build_remote_layout,
     find_unmapped_local_paths,
+    PerUserSystemError,
     plan_watch_action,
     ReconcileUnavailable,
     render_tapis_request,
@@ -345,6 +346,65 @@ def test_job_name_sanitized_and_bounded():
     name = _job_name("g/12:3", 0)
     assert " " not in name and "/" not in name and ":" not in name
     assert len(name) <= 64
+
+
+# ---------------------------------------------------------------------------
+# Per-user systems: refuse to submit unless Tapis will run the job as the user
+# ---------------------------------------------------------------------------
+
+
+class _SystemsClient:
+    def __init__(self, systems):
+        self.systems = systems
+        self.lookups = []
+
+    def get_system(self, system_id, *, token):
+        self.lookups.append(system_id)
+        system = self.systems[system_id]
+        if isinstance(system, Exception):
+            raise system
+        return system
+
+
+def _systems_runner(systems):
+    runner: Any = TapisJobRunner.__new__(TapisJobRunner)
+    runner.exec_system_id = "exec"
+    runner.staging_system_id = "staging"
+    runner.client = _SystemsClient(systems)
+    runner._per_user_systems = set()
+    return runner
+
+
+def _user_token():
+    return UserTapisToken(access_token="jwt", tapis_username="alice")
+
+
+def test_per_user_systems_are_accepted_and_remembered():
+    runner = _systems_runner(
+        {"exec": {"effectiveUserId": "${apiUserId}"}, "staging": {"effectiveUserId": "${apiUserId}"}}
+    )
+
+    runner._require_per_user_systems(_user_token())
+    runner._require_per_user_systems(_user_token())
+
+    assert sorted(runner.client.lookups) == ["exec", "staging"]
+
+
+def test_a_static_effective_user_is_refused():
+    # A static effectiveUserId runs every user's job as one host account --
+    # exactly the separation this runner exists to provide.
+    runner = _systems_runner({"exec": {"effectiveUserId": "galaxy"}, "staging": {"effectiveUserId": "${apiUserId}"}})
+
+    with pytest.raises(PerUserSystemError, match="exec"):
+        runner._require_per_user_systems(_user_token())
+    assert "exec" not in runner._per_user_systems
+
+
+def test_an_unreadable_system_is_refused_not_assumed():
+    runner = _systems_runner({"exec": RuntimeError("503"), "staging": {"effectiveUserId": "${apiUserId}"}})
+
+    with pytest.raises(PerUserSystemError, match="exec"):
+        runner._require_per_user_systems(_user_token())
 
 
 def test_token_error_message_actionable_per_code():

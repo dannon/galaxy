@@ -162,6 +162,18 @@ class TapisClient:
         resp = self._request("post", "/v3/jobs/submit", token=token, json_body=request)
         return self._unwrap(resp) or {}
 
+    def get_system(self, system_id: str, *, token: str) -> dict[str, Any]:
+        # resolveEffectiveUser=false returns effectiveUserId as configured; by
+        # default Tapis substitutes the caller for ${apiUserId}, which hides
+        # whether the system is per-user at all.
+        resp = self._request(
+            "get",
+            f"/v3/systems/{self._seg(system_id)}",
+            token=token,
+            params={"resolveEffectiveUser": "false"},
+        )
+        return self._unwrap(resp) or {}
+
     def get_status(self, uuid: str, *, token: str) -> dict[str, Any]:
         # result is JobStatusDisplay {status, condition}. remoteOutcome /
         # remoteResultInfo live on the full record (get_job), not here.
