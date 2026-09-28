@@ -350,6 +350,7 @@ def test_job_name_sanitized_and_bounded():
 def test_token_error_message_actionable_per_code():
     assert "link" in token_error_message(TapisTokenError(TapisTokenError.NO_LINKED_IDENTITY, "x")).lower()
     assert "expired" in token_error_message(TapisTokenError(TapisTokenError.REFRESH_FAILED, "x")).lower()
+    assert "log in again" in token_error_message(TapisTokenError(TapisTokenError.IDENTITY_MISMATCH, "x")).lower()
     msg = token_error_message(TapisTokenError(TapisTokenError.NO_CREDENTIAL, "x", system_id="ls6"))
     assert "ls6" in msg
 

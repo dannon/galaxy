@@ -4,8 +4,13 @@ The runner needs exactly two things per Galaxy user, and nothing about how the
 user authenticated:
 
 1. a valid Tapis access token for the CWIC tenant (refreshed transparently), and
-2. that token's ``tapis/username`` claim, which Tapis resolves to a host login
+2. the Tapis username that token belongs to, which Tapis resolves to a host login
    with registered credentials on the staging and execution systems.
+
+The username is also who the service identity grants dataset access to, so it
+must come from a verified source -- the ``<tenant>:<username>`` uid Galaxy's Tapis
+login backend records from a server-side ``/v3/oauth2/userinfo`` call -- with the
+token's own (unverified) claim required to agree. Any disagreement fails closed.
 
 Everything upstream -- RAS federation, TACC account linking/provisioning, token
 lifecycle -- lives behind :class:`TapisTokenSource` and is invisible here. That
@@ -49,14 +54,16 @@ class TapisTokenError(Exception):
     """A typed, user-actionable token failure.
 
     ``code`` is one of NO_LINKED_IDENTITY / REFRESH_FAILED / NO_CREDENTIAL /
-    NO_TOKEN. The runner turns this into a queue-time ``job_wrapper.fail()`` with
-    an actionable message ("link your TACC account"), never a stack trace.
+    NO_TOKEN / IDENTITY_MISMATCH. The runner turns this into a queue-time
+    ``job_wrapper.fail()`` with an actionable message ("link your TACC account"),
+    never a stack trace.
     """
 
     NO_LINKED_IDENTITY = "NO_LINKED_IDENTITY"
     REFRESH_FAILED = "REFRESH_FAILED"
     NO_CREDENTIAL = "NO_CREDENTIAL"
     NO_TOKEN = "NO_TOKEN"
+    IDENTITY_MISMATCH = "IDENTITY_MISMATCH"
 
     def __init__(self, code: str, message: str, *, system_id: str | None = None):
         self.code = code
@@ -117,9 +124,9 @@ class TapisTokenSource(Protocol):
 def decode_jwt_claims(token: str) -> dict[str, Any]:
     """Best-effort, UNVERIFIED decode of a JWT payload.
 
-    Used only to read the ``tapis/username`` claim from an access token Galaxy
-    already trusts (it came from the Authenticator via the OIDC flow). Not a
-    security check -- signature verification is Tapis's job.
+    Used only to cross-check a token against an identity established elsewhere
+    and to read its expiry. Never the source of an identity -- signature
+    verification is Tapis's job.
     """
     parts = token.split(".")
     if len(parts) != 3:
@@ -133,28 +140,30 @@ def decode_jwt_claims(token: str) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(raw))
 
 
-def tapis_username_from_token(token: str, *, fallback: str | None = None) -> str:
-    """Extract the Tapis username from an access token.
+def confirm_token_identity(token: str, *, username: str, tenant: str | None) -> None:
+    """Require the token's ``tapis/username`` (and tenant, if present) to match.
 
-    Prefers the ``tapis/username`` claim; falls back to ``sub`` before the
-    ``@tenant`` suffix, then to ``fallback``. NOTE: the exact claim TACC's
-    Authenticator emits should be confirmed against a live token in the Phase 0
-    spike; this handles the documented shapes.
+    The expected identity comes from somewhere verified; this only catches a
+    stored token that belongs to someone else. There is deliberately no fallback
+    to ``sub`` -- truncating ``alice@elsewhere`` to ``alice`` is how one identity
+    ends up standing in for another.
     """
     try:
         claims = decode_jwt_claims(token)
     except (ValueError, json.JSONDecodeError):
         claims = {}
-    username = claims.get("tapis/username")
-    if not username:
-        sub = claims.get("sub")
-        if isinstance(sub, str) and sub:
-            username = sub.split("@", 1)[0]
-    if not username:
-        username = fallback
-    if not username:
-        raise TapisTokenError(TapisTokenError.NO_LINKED_IDENTITY, "could not determine tapis username from token")
-    return username
+    claimed = claims.get("tapis/username")
+    if claimed != username:
+        raise TapisTokenError(
+            TapisTokenError.IDENTITY_MISMATCH,
+            f"access token names {claimed!r}, expected {username!r}",
+        )
+    claimed_tenant = claims.get("tapis/tenant_id")
+    if tenant and claimed_tenant is not None and claimed_tenant != tenant:
+        raise TapisTokenError(
+            TapisTokenError.IDENTITY_MISMATCH,
+            f"access token is for tenant {claimed_tenant!r}, expected {tenant!r}",
+        )
 
 
 def _expiry_from_claims(token: str) -> datetime | None:
@@ -185,7 +194,9 @@ class StaticMapTokenSource:
     def __init__(self, mapping: dict[str, dict[str, Any]], *, user_key: str = "email"):
         seen: dict[str, str] = {}
         for gkey, entry in mapping.items():
-            tuser = entry.get("tapis_username") or tapis_username_from_token(entry["access_token"])
+            tuser = entry.get("tapis_username")
+            if not tuser:
+                raise ValueError(f"StaticMapTokenSource: entry for {gkey!r} needs an explicit tapis_username")
             if tuser in seen:
                 raise ValueError(
                     f"StaticMapTokenSource: tapis username {tuser!r} mapped to both "
@@ -209,7 +220,8 @@ class StaticMapTokenSource:
         if not entry:
             raise TapisTokenError(TapisTokenError.NO_LINKED_IDENTITY, f"no Tapis identity mapped for {key!r}")
         access_token = entry["access_token"]
-        tapis_username = entry.get("tapis_username") or tapis_username_from_token(access_token)
+        tapis_username = entry["tapis_username"]
+        confirm_token_identity(access_token, username=tapis_username, tenant=None)
         expires_at = entry.get("expires_at") or _expiry_from_claims(access_token)
         return UserTapisToken(access_token=access_token, tapis_username=tapis_username, expires_at=expires_at)
 
@@ -223,15 +235,30 @@ class OIDCTokenSource:
     machinery Galaxy PR #22484 uses for DRS. Galaxy is imported lazily so this
     module stays importable/testable without a Galaxy environment.
 
-    ``provider`` is the OIDC provider name for Tapis (e.g. ``"tapis"``).
-    Construct with the request transaction and the app's AuthnzManager; both are
-    available to a runner via ``self.app``.
+    ``provider`` is the OIDC provider name for Tapis (e.g. ``"tapis"``) and
+    ``tenant`` the Tapis tenant the runner submits to. Construct with the request
+    transaction and the app's AuthnzManager; both are available to a runner via
+    ``self.app``.
+
+    The username comes from the login-time uid (``galaxy.authnz.tapis`` stores
+    ``"<tenant>:<username>"`` from Tapis's userinfo endpoint), not from the token.
     """
 
-    def __init__(self, trans: Any, authnz_manager: Any, *, provider: str):
+    def __init__(self, trans: Any, authnz_manager: Any, *, provider: str, tenant: str):
         self._trans = trans
         self._authnz = authnz_manager
         self._provider = provider
+        self._tenant = tenant
+
+    def _username_from_login(self, auth: Any) -> str:
+        uid = getattr(auth, "uid", None) or ""
+        uid_tenant, sep, username = uid.partition(":")
+        if not sep or not username or uid_tenant != self._tenant:
+            raise TapisTokenError(
+                TapisTokenError.IDENTITY_MISMATCH,
+                f"linked {self._provider!r} identity {uid!r} is not a {self._tenant!r} account",
+            )
+        return username
 
     def _auth_for(self, user: Any) -> Any:
         for authnz_token in getattr(user, "social_auth", []) or []:
@@ -265,8 +292,17 @@ class OIDCTokenSource:
         access_token = extra.get("access_token")
         if not access_token:
             raise TapisTokenError(TapisTokenError.NO_TOKEN, f"no access token stored for {self._provider!r}")
-        tapis_username = tapis_username_from_token(access_token, fallback=getattr(auth, "uid", None))
+        tapis_username = self._username_from_login(auth)
+        confirm_token_identity(access_token, username=tapis_username, tenant=self._tenant)
+        # Most refresh failures come back as reauthentication_required=False, so the
+        # stored token's own expiry is the only thing standing between a failed
+        # refresh and handing a stale token to grants and submission.
         expires_at = _expiry_from_claims(access_token)
+        if expires_at is None or _is_expiring(expires_at, timedelta(0)):
+            raise TapisTokenError(
+                TapisTokenError.REFRESH_FAILED,
+                f"{self._provider!r} token is expired or has no expiry and could not be refreshed",
+            )
         return UserTapisToken(access_token=access_token, tapis_username=tapis_username, expires_at=expires_at)
 
 

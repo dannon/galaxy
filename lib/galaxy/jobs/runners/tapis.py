@@ -466,6 +466,10 @@ def token_error_message(exc: TapisTokenError) -> str:
         TapisTokenError.NO_TOKEN: (
             "No Tapis access token is available for your account. Re-link your TACC account and try again."
         ),
+        TapisTokenError.IDENTITY_MISMATCH: (
+            "Your stored TACC/Tapis session does not match the TACC account linked to your Galaxy account. "
+            "Please log out and log in again with your TACC account."
+        ),
     }
     base = messages.get(exc.code, "Could not obtain a Tapis access token for your account.")
     system_id = exc.system_id
@@ -611,7 +615,9 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
         if authnz_manager is None:
             raise RuntimeError("token_source is 'oidc' but OIDC is not enabled in this Galaxy (enable_oidc).")
         trans = self._build_trans_for(job)
-        source = OIDCTokenSource(trans, authnz_manager, provider=self.runner_params["oidc_provider"])
+        source = OIDCTokenSource(
+            trans, authnz_manager, provider=self.runner_params["oidc_provider"], tenant=self.tenant
+        )
         return source.get_user_token(user)
 
     def _build_trans_for(self, job: Any) -> _ProxyTrans:
