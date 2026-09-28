@@ -96,6 +96,19 @@ def test_submit_job_posts_request_and_unwraps_result():
     assert call["headers"]["X-Tapis-Token"] == TOKEN
 
 
+def test_get_system_asks_for_the_unresolved_effective_user():
+    # By default Tapis resolves ${apiUserId} to the caller, which would make a
+    # per-user system and a static one look identical to the check that uses this.
+    client, session = make_client(default=envelope({"id": "exec", "effectiveUserId": "${apiUserId}"}))
+
+    system = client.get_system("exec", token=TOKEN)
+
+    assert system["effectiveUserId"] == "${apiUserId}"
+    assert session.last["method"] == "get"
+    assert session.last["url"] == f"{BASE}/v3/systems/exec"
+    assert session.last["params"]["resolveEffectiveUser"] == "false"
+
+
 def test_get_status_returns_status_and_condition():
     client, session = make_client(default=envelope({"status": "FAILED", "condition": "JOB_REMOTE_OUTCOME_ERROR"}))
 
