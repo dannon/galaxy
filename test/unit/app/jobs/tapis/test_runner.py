@@ -13,7 +13,7 @@ import types
 from datetime import (
     datetime,
     timedelta,
-    timezone,
+    UTC,
 )
 from typing import Any
 
@@ -515,7 +515,7 @@ def test_check_watched_item_backoff_skips_poll():
     runner.client = _FakeStatusClient({"status": "FINISHED"})
     jw = types.SimpleNamespace(get_id_tag=lambda: "1")
     ajs = _fake_ajs(jw)
-    ajs.next_poll_at = datetime.now(timezone.utc) + timedelta(seconds=60)
+    ajs.next_poll_at = datetime.now(UTC) + timedelta(seconds=60)
 
     result = runner.check_watched_item(ajs)
     assert result is ajs

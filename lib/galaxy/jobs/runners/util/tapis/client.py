@@ -35,7 +35,7 @@ import base64
 from datetime import (
     datetime,
     timedelta,
-    timezone,
+    UTC,
 )
 from typing import (
     Any,
@@ -367,13 +367,13 @@ def _parse_expiry(obj: dict[str, Any]) -> datetime | None:
     if isinstance(raw, str) and raw:
         try:
             dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
         except (ValueError, TypeError):
             pass
     secs = obj.get("expires_in")
     if secs is not None:
         try:
-            return datetime.now(timezone.utc) + timedelta(seconds=float(secs))
+            return datetime.now(UTC) + timedelta(seconds=float(secs))
         except (ValueError, TypeError):
             return None
     return None
