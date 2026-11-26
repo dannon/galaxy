@@ -32,6 +32,7 @@ from galaxy.jobs.runners.tapis import (
     find_unmapped_local_paths,
     PerUserSystemError,
     plan_watch_action,
+    remote_tmp_dir_creation_statement,
     ReconcileUnavailable,
     render_tapis_request,
     rewrite_command_paths,
@@ -643,7 +644,7 @@ def _install_fake_compute_environment(monkeypatch):
     monkeypatch.setattr(runner_module, "TapisComputeEnvironment", _FakeCE)
 
 
-def test_dry_run_writes_manifest_and_request_deriving_fileinputs(monkeypatch, tmp_path):
+def _dry_run_job(monkeypatch, tmp_path, *, job_script="#!/bin/sh\nrun-the-tool\n", fail=None):
     _install_fake_surface(monkeypatch, supported=True)
     _install_fake_compute_environment(monkeypatch)
     build_command_kwargs = {}
@@ -683,7 +684,13 @@ def test_dry_run_writes_manifest_and_request_deriving_fileinputs(monkeypatch, tm
 
     # Stub the Galaxy-heavy internals queue_job calls after prepare().
     runner._find_container = lambda *a, **k: None
-    runner.get_job_file = lambda job_wrapper, **k: "#!/bin/sh\nrun-the-tool\n"
+    job_file_kwargs: dict[str, Any] = {}
+
+    def fake_get_job_file(job_wrapper, **kwargs):
+        job_file_kwargs.update(kwargs)
+        return job_script.format(work=work)
+
+    runner.get_job_file = fake_get_job_file
     runner.write_executable_script = lambda path, contents, job_io=None: open(path, "w").write(contents)
     runner.get_work_dir_outputs = lambda *a, **k: []
 
@@ -702,11 +709,23 @@ def test_dry_run_writes_manifest_and_request_deriving_fileinputs(monkeypatch, tm
         job_io=job_io,
         extra_filenames=[],
         job_destination=types.SimpleNamespace(id="tapis", params={"nodeCount": "1", "memoryMB": "8000"}),
+        get_destination_configuration=lambda key, default=None: default,
         set_external_id=lambda uuid: None,
-        fail=lambda *a, **k: pytest.fail(f"job failed unexpectedly: {a} {k}"),
+        fail=fail or (lambda *a, **k: pytest.fail(f"job failed unexpectedly: {a} {k}")),
     )
+    return runner, jw, work, build_command_kwargs, job_file_kwargs
+
+
+def test_dry_run_writes_manifest_and_request_deriving_fileinputs(monkeypatch, tmp_path):
+    runner, jw, work, build_command_kwargs, job_file_kwargs = _dry_run_job(monkeypatch, tmp_path)
 
     runner.queue_job(jw)
+
+    # The wrapper makes its tmp dir on the execution system, not in Galaxy's
+    # local job directory.
+    tmp_statement = job_file_kwargs["tmp_dir_creation_statement"]
+    assert "/scratch/alice/galaxy/7-0/staged/tmp" in tmp_statement
+    assert str(work) not in tmp_statement
 
     # Nothing was submitted (dry_run).
     assert runner.client.submitted == []
@@ -746,6 +765,36 @@ def test_dry_run_writes_manifest_and_request_deriving_fileinputs(monkeypatch, tm
     # Control files are sourced from the staging system at their staged path.
     wrapper = next(sf for sf in manifest.staged_files if sf.role == StagedFileRole.WRAPPER)
     assert wrapper.tapis_source_url == f"tapis://cwic-staging{wrapper.remote_path}"
+
+
+def test_a_job_script_still_pointing_at_the_local_job_dir_is_refused(monkeypatch, tmp_path):
+    failures = []
+    runner, jw, work, _, _ = _dry_run_job(
+        monkeypatch,
+        tmp_path,
+        job_script="#!/bin/sh\ncd '{work}/elsewhere'\nrun-the-tool\n",
+        fail=lambda message, **k: failures.append(message),
+    )
+
+    runner.queue_job(jw)
+
+    assert len(failures) == 1
+    assert "local paths" in failures[0]
+    assert not (work / "tapis_request.json").exists()
+
+
+def test_remote_tmp_dir_statement_uses_the_remote_path():
+    statement = remote_tmp_dir_creation_statement(None, "/scratch/alice/7-0/staged/tmp")
+
+    assert "mkdir -p '/scratch/alice/7-0/staged/tmp'" in statement
+    assert statement.endswith("echo '/scratch/alice/7-0/staged/tmp')")
+    assert remote_tmp_dir_creation_statement("true", "/r/tmp") == remote_tmp_dir_creation_statement(None, "/r/tmp")
+
+
+def test_remote_tmp_dir_statement_keeps_an_explicit_expression():
+    # A destination's tmp_dir can be a shell expression such as $TMPDIR; it
+    # names a location on the execution host already, so it passes through.
+    assert remote_tmp_dir_creation_statement("$TMPDIR", "/r/tmp") == "$TMPDIR"
 
 
 def test_wrapper_app_arg_name_matches_the_registered_app_definition():
