@@ -400,6 +400,32 @@ def test_a_static_effective_user_is_refused():
     assert "exec" not in runner._per_user_systems
 
 
+@pytest.mark.parametrize("flag", [True, "true"])
+def test_the_dynamic_flag_is_trusted_over_a_resolved_user(flag):
+    # Live Tapis resolves ${apiUserId} to the caller even with
+    # resolveEffectiveUser=false; isDynamicEffectiveUser still tells the truth.
+    # A select= read returns the flag as a string.
+    resolved = {"effectiveUserId": "alice", "isDynamicEffectiveUser": flag}
+    runner = _systems_runner({"exec": resolved, "staging": resolved})
+
+    runner._require_per_user_systems(_user_token())
+
+    assert runner._per_user_systems == {"exec", "staging"}
+
+
+@pytest.mark.parametrize("flag", [False, "false"])
+def test_a_static_flag_is_refused_whatever_the_user_field_says(flag):
+    runner = _systems_runner(
+        {
+            "exec": {"effectiveUserId": "${apiUserId}", "isDynamicEffectiveUser": flag},
+            "staging": {"effectiveUserId": "${apiUserId}"},
+        }
+    )
+
+    with pytest.raises(PerUserSystemError, match="exec"):
+        runner._require_per_user_systems(_user_token())
+
+
 def test_an_unreadable_system_is_refused_not_assumed():
     runner = _systems_runner({"exec": RuntimeError("503"), "staging": {"effectiveUserId": "${apiUserId}"}})
 
