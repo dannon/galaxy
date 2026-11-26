@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from datetime import (
     datetime,
     timedelta,
-    timezone,
+    UTC,
 )
 from typing import (
     Any,
@@ -102,9 +102,9 @@ class ServiceTapisToken:
 def _is_expiring(expires_at: datetime | None, skew: timedelta, *, now: datetime | None = None) -> bool:
     if expires_at is None:
         return False  # unknown expiry -> assume caller manages refresh elsewhere
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
+        expires_at = expires_at.replace(tzinfo=UTC)
     return now + skew >= expires_at
 
 
@@ -174,7 +174,7 @@ def _expiry_from_claims(token: str) -> datetime | None:
     if exp is None:
         return None
     try:
-        return datetime.fromtimestamp(float(exp), tz=timezone.utc)
+        return datetime.fromtimestamp(float(exp), tz=UTC)
     except (TypeError, ValueError, OverflowError):
         return None
 

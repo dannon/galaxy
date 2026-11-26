@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import (
     datetime,
     timedelta,
-    timezone,
+    UTC,
 )
 from enum import Enum
 from typing import (
@@ -998,7 +998,7 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
             tapis_uuid=tapis_uuid,
             manifest=manifest,
             manifest_path=manifest_path,
-            next_poll_at=datetime.now(timezone.utc),
+            next_poll_at=datetime.now(UTC),
         )
         ajs.old_state = model.Job.states.NEW
         ajs.running = False
@@ -1206,7 +1206,7 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
         RUNNING; a terminal state routes through states.route_terminal to
         either the finish/check_tool_output path or fail_job.
         """
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if ajs.next_poll_at is not None and now < ajs.next_poll_at:
             return ajs
 
@@ -1408,7 +1408,7 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
             tapis_uuid=tapis_uuid,
             manifest=manifest,
             manifest_path=manifest_path,
-            next_poll_at=datetime.now(timezone.utc),
+            next_poll_at=datetime.now(UTC),
         )
         if job.state in (model.Job.states.RUNNING, model.Job.states.STOPPED):
             ajs.old_state = model.Job.states.RUNNING
@@ -1453,7 +1453,7 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
             tapis_uuid=tapis_uuid,
             manifest=manifest,
             manifest_path=manifest_path,
-            next_poll_at=datetime.now(timezone.utc),
+            next_poll_at=datetime.now(UTC),
         )
         ajs.old_state = model.Job.states.QUEUED
         ajs.running = False
