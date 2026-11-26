@@ -163,9 +163,9 @@ class TapisClient:
         return self._unwrap(resp) or {}
 
     def get_system(self, system_id: str, *, token: str) -> dict[str, Any]:
-        # resolveEffectiveUser=false returns effectiveUserId as configured; by
-        # default Tapis substitutes the caller for ${apiUserId}, which hides
-        # whether the system is per-user at all.
+        # resolveEffectiveUser=false is meant to return effectiveUserId as
+        # configured, but some deployments resolve ${apiUserId} anyway; the
+        # caller checks isDynamicEffectiveUser first.
         resp = self._request(
             "get",
             f"/v3/systems/{self._seg(system_id)}",

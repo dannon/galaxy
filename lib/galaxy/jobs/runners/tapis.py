@@ -653,10 +653,19 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
                     f"could not confirm Tapis system {system_id!r} runs jobs as the submitting user: {exc}"
                 ) from exc
             effective_user = system.get("effectiveUserId")
-            if effective_user != API_USER_ID:
+            # Tapis resolves ${apiUserId} to the caller even with
+            # resolveEffectiveUser=false, so the flag is the reliable signal; a
+            # select= read returns it as a string. The raw value is the fallback
+            # for a server that doesn't send the flag.
+            dynamic = system.get("isDynamicEffectiveUser")
+            if dynamic is None:
+                per_user = effective_user == API_USER_ID
+            else:
+                per_user = dynamic is True or dynamic == "true"
+            if not per_user:
                 raise PerUserSystemError(
-                    f"Tapis system {system_id!r} has effectiveUserId {effective_user!r}, not {API_USER_ID}; "
-                    "jobs would not run as the submitting user"
+                    f"Tapis system {system_id!r} is not per-user (effectiveUserId {effective_user!r}, "
+                    f"isDynamicEffectiveUser {dynamic!r}); jobs would not run as the submitting user"
                 )
             self._per_user_systems.add(system_id)
 
