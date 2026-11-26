@@ -269,6 +269,21 @@ def find_unmapped_local_paths(text: str, local_job_dir: str) -> list[str]:
     return sorted(set(re.findall(re.escape(root) + r"[^\s'\"<>|;)&]*", text)))
 
 
+def remote_tmp_dir_creation_statement(configured: Any, remote_tmp_dir: str) -> str:
+    """``JobWrapper.tmp_dir_creation_statement`` for the execution system.
+
+    Galaxy's own statement creates ``<local job dir>/tmp``, which doesn't exist
+    remotely. An explicit expression (e.g. ``$TMPDIR``) already names a location
+    on the execution host, so it passes through, as it does in Galaxy.
+    """
+    try:
+        if configured and not asbool(configured):
+            return configured
+    except ValueError:
+        return configured
+    return f"$(mkdir -p '{remote_tmp_dir}'; echo '{remote_tmp_dir}')"
+
+
 def _normalize_scheduler_options(value: Any) -> list[Any] | None:
     """Accept a list of directives or a comma/newline separated string.
 
@@ -867,7 +882,18 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
                 exit_code_path=exit_code_remote,
                 shell=job_wrapper.shell,
                 working_directory=layout.job_dir,
+                tmp_dir_creation_statement=remote_tmp_dir_creation_statement(
+                    job_wrapper.get_destination_configuration("tmp_dir", None), layout.tmp_dir
+                ),
             )
+            leftovers = find_unmapped_local_paths(script, work)
+            if leftovers:
+                log.error("(%s) unmapped local paths in job script: %s", id_tag, leftovers)
+                job_wrapper.fail(
+                    "Galaxy generated a job script referencing local paths that cannot be "
+                    "staged to the execution system: " + ", ".join(leftovers[:5])
+                )
+                return
             self.write_executable_script(wrapper_local, script, job_io=job_wrapper.job_io)
 
             # 8) Seal the manifest (pass 2: control files + expected outputs).
