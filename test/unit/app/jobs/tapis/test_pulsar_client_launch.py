@@ -54,6 +54,10 @@ class RecordingTapisClient:
         with open(local_path, "rb") as fh:
             self.uploads[path] = fh.read()
 
+    def files_delete(self, system_id, path, *, token):
+        self.tokens.add(token)
+        self.calls.append(("delete", system_id, path))
+
     def submit_job(self, request, *, token):
         self.tokens.add(token)
         self.calls.append(("submit",))
