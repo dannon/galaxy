@@ -22,6 +22,7 @@ from galaxy import model
 from galaxy.jobs.runners import (
     AsynchronousJobState,
     ContainerRequiredException,
+    JobState,
     RunnerParams,
 )
 from galaxy.jobs.runners.pulsar import (
@@ -224,8 +225,11 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         if poll_interval < floor:
             raise ValueError(f"tapis_status_poll_interval must be at least {floor:g} seconds")
         self._clock = time.monotonic
-        # Galaxy job id -> when that job may next ask Tapis for its status; monitor thread only.
+        # Galaxy job id -> when that job may next ask Tapis for its status.
         self._next_status_poll: dict[int, float] = {}
+        # Galaxy job id -> the client finish_job already read the final status with, for the
+        # length of that finish_job call.
+        self._finishing_clients: dict[int, TapisPulsarJobClient] = {}
         self._token_source = self._build_token_source()
         # Looks up each user's scratch root when no jobs_directory is configured.
         self.scratch_resolver: ScratchResolver | None = None
@@ -487,6 +491,9 @@ class PulsarTapisJobRunner(PulsarJobRunner):
     def get_client_from_state(self, job_state: AsynchronousJobState) -> TapisPulsarJobClient:
         job_wrapper = job_state.job_wrapper
         job = job_wrapper.get_job()
+        finishing = self._finishing_clients.get(job_wrapper.job_id)
+        if finishing is not None and finishing.external_id == job.get_job_runner_external_id():
+            return finishing
         try:
             identity = self._tapis_identity(job)
         except (TapisTokenError, TapisTransientError) as exc:
@@ -511,11 +518,36 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         now = self._clock()
         if now < self._next_status_poll.get(job_id, now):
             return job_state
-        self._next_status_poll[job_id] = now + self.tapis_params["tapis_status_poll_interval"]
+        next_poll = self._next_status_poll[job_id] = now + self.tapis_params["tapis_status_poll_interval"]
         result = super().check_watched_item_state(job_state)
-        if result is None:
+        # finish_job may already have put the job back to watch, with its own next poll.
+        if result is None and self._next_status_poll.get(job_id) == next_poll:
             self._next_status_poll.pop(job_id, None)
         return result
+
+    def finish_job(self, job_state: JobState) -> None:
+        assert isinstance(job_state, AsynchronousJobState)
+        job_id = job_state.job_wrapper.job_id
+        try:
+            client = self.get_client_from_state(job_state)
+            client.full_status()
+        except PulsarClientTransportError as exc:
+            # PulsarJobRunner fails the job for any error here, though the Tapis job is over
+            # and may well have succeeded; watch it again and finish on a later poll.
+            log.error("(%s) Communication error with Tapis finishing job, will retry: %s", job_id, exc)
+            self._next_status_poll[job_id] = self._clock() + self.tapis_params["tapis_status_poll_interval"]
+            self.monitor_job(job_state)
+            return
+        except Exception:
+            # PulsarJobRunner's finish_job runs into the same error and fails the job for it.
+            super().finish_job(job_state)
+            return
+        # The client caches the final status, so Pulsar's finish path makes no second read.
+        self._finishing_clients[job_id] = client
+        try:
+            super().finish_job(job_state)
+        finally:
+            self._finishing_clients.pop(job_id, None)
 
     def _update_job_state_for_status(
         self,
