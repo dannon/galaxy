@@ -5,11 +5,8 @@ remote call goes through the Tapis Files and Jobs APIs with the user's own token
 (see ``galaxy.jobs.runners.util.tapis.pulsar_client``).
 """
 
-import json
 import logging
-import os
 import posixpath
-from types import SimpleNamespace
 from typing import (
     Any,
     Protocol,
@@ -38,7 +35,9 @@ from galaxy.jobs.runners.util.tapis.pulsar_client import (
     TapisPulsarJobClient,
 )
 from galaxy.jobs.runners.util.tapis.tokens import (
+    load_token_map,
     OIDCTokenSource,
+    RunnerTrans,
     StaticMapTokenSource,
     TapisTokenError,
     TapisTokenSource,
@@ -84,17 +83,12 @@ _CLIENT_DEFAULTS = {
 }
 
 
+# Pulsar statuses a stopped job can be polled in that mean the Tapis job is over.
+_ENDED_STATUSES = ("failed", "lost")
+
+
 class ScratchResolver(Protocol):
     def resolve(self, tapis_username: str, token: UserTapisToken) -> str: ...
-
-
-def _load_token_map(value: str | None) -> dict[str, Any]:
-    if not value:
-        return {}
-    if os.path.exists(value):
-        with open(value) as fh:
-            return dict(json.load(fh))
-    return dict(json.loads(value))
 
 
 class PulsarTapisJobRunner(PulsarJobRunner):
@@ -134,7 +128,7 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         if kind == "static":
             if not params["token_map"]:
                 raise ValueError("token_source 'static' requires 'token_map'")
-            return StaticMapTokenSource(_load_token_map(params["token_map"]), user_key=params["token_map_user_key"])
+            return StaticMapTokenSource(load_token_map(params["token_map"]), user_key=params["token_map_user_key"])
         if kind == "oidc":
             if not params["tapis_tenant"]:
                 raise ValueError("token_source 'oidc' requires 'tapis_tenant'")
@@ -157,8 +151,7 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         authnz_manager = getattr(self.app, "authnz_manager", None)
         if authnz_manager is None:
             raise RuntimeError("token_source 'oidc' needs OIDC enabled in this Galaxy (enable_oidc)")
-        # A runner thread has no web transaction; the refresh gets the native Tapis runner's stand-in.
-        trans = SimpleNamespace(app=self.app, sa_session=self.sa_session, user=user)
+        trans = RunnerTrans(app=self.app, sa_session=self.sa_session, user=user)
         source = OIDCTokenSource(
             trans, authnz_manager, provider=self.tapis_params["oidc_provider"], tenant=self.tapis_params["tapis_tenant"]
         )
@@ -173,7 +166,17 @@ class PulsarTapisJobRunner(PulsarJobRunner):
                 raise TapisTokenError(
                     SCRATCH_UNRESOLVED, "no jobs_directory configured and no scratch resolver to find one"
                 )
-            scratch = self.scratch_resolver.resolve(user_token.tapis_username, user_token)
+            try:
+                scratch = self.scratch_resolver.resolve(user_token.tapis_username, user_token)
+            except (TapisTokenError, TapisTransientError):
+                raise
+            except Exception as exc:
+                # Polling only keeps watching through token and transient errors, and a
+                # failed lookup (say, an unreadable cache file) shouldn't end a running job.
+                detail = str(exc).replace(user_token.access_token, "<token>")
+                raise TapisTokenError(
+                    SCRATCH_UNRESOLVED, f"scratch lookup failed: {type(exc).__name__}: {detail}"
+                ) from exc
             jobs_directory = posixpath.join(scratch, self.tapis_params["jobs_subdir"])
         return TapisIdentity(
             username=user_token.tapis_username, token=user_token.access_token, jobs_directory=jobs_directory
@@ -206,6 +209,7 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         return client_manager.get_client(self._client_params(job_destination_params), str(job_id), **get_client_kwds)
 
     def get_client_from_wrapper(self, job_wrapper: "MinimalJobWrapper") -> TapisPulsarJobClient:
+        # PulsarJobRunner's body, repeated because it calls get_client with no way to pass the identity.
         job = job_wrapper.get_job()
         params = job_wrapper.job_destination.params.copy()
         params["resubmission_count"] = job.resubmission_count
@@ -251,9 +255,13 @@ class PulsarTapisJobRunner(PulsarJobRunner):
             log.error("(%s) Communication error with Tapis stopping job, will retry: %s", job_state.job_id, exc)
             return job_state
         except TapisApiError as exc:
-            log.warning("(%s) Tapis would not cancel stopped job, finishing it: %s", job_state.job_id, exc)
-            self.mark_as_finished(job_state)
-            return None
+            if pulsar_status in _ENDED_STATUSES:
+                log.warning("(%s) Tapis would not cancel stopped job, already over: %s", job_state.job_id, exc)
+                self.mark_as_finished(job_state)
+                return None
+            # The Tapis job may still be running; the next poll sees it end or cancels again.
+            log.error("(%s) Tapis would not cancel stopped job, will retry: %s", job_state.job_id, exc)
+            return job_state
 
     def stop_job(self, job_wrapper: "MinimalJobWrapper") -> None:
         job = job_wrapper.get_job()
@@ -268,6 +276,8 @@ class PulsarTapisJobRunner(PulsarJobRunner):
                 job.destination_params or {}, job.id, external_id=external_id, identity=self._tapis_identity(job)
             )
             client.kill()
+        except (PulsarClientTransportError, TapisTransientError):
+            log.exception("(%s) Could not reach Tapis to cancel job %s", job.id, external_id)
         except Exception:
             # fail_job stops a job before failing it, and that is often one Tapis already ended.
             log.warning("(%s) Could not cancel Tapis job %s", job.id, external_id, exc_info=True)
