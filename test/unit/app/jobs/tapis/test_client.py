@@ -532,3 +532,78 @@ def test_transient_errors_classified(error):
     with pytest.raises(TapisTransientError) as exc:
         client.files_list("s", "p", token=TOKEN)
     assert TOKEN not in str(exc.value)
+
+
+def test_files_upload_from_body_has_length_and_reads_in_pieces(tmp_path):
+    source = tmp_path / "big.dat"
+    source.write_bytes(b"0123456789" * 50)
+    seen = {}
+
+    def handler(method, url, kwargs):
+        body = kwargs["data"]
+        seen["length"] = len(body)
+        pieces = []
+        while True:
+            piece = body.read(7)
+            if not piece:
+                break
+            assert len(piece) <= 7
+            pieces.append(piece)
+        seen["body"] = b"".join(pieces)
+        seen["boundary"] = kwargs["headers"]["Content-Type"].split("boundary=")[1]
+        return FakeResponse(200, {"status": "success"})
+
+    client, _ = make_client(handler=handler)
+    client.files_upload_from("s", "d/big.dat", str(source), token=TOKEN)
+
+    assert seen["length"] == len(seen["body"])
+    assert seen["body"].endswith(b"0123456789\r\n--" + seen["boundary"].encode() + b"--\r\n")
+    assert seen["body"].count(b"0123456789" * 50) == 1
+
+
+def test_error_responses_are_closed():
+    closed = []
+
+    class Closable(FakeResponse):
+        def close(self):
+            closed.append(True)
+
+    client, _ = make_client(default=Closable(503, text="busy"))
+    with pytest.raises(TapisTransientError):
+        client.files_download_to("s", "p", "/nonexistent-dir/x", token=TOKEN, retries=0)
+    assert closed == [True]
+
+
+def test_2xx_with_non_json_body_is_transient():
+    client, _ = make_client(default=FakeResponse(200, text="<html>gateway</html>"))
+    with pytest.raises(TapisTransientError) as exc:
+        client.get_status("JOB-1", token=TOKEN)
+    assert "gateway" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        requests.exceptions.InvalidURL("bad"),
+        requests.exceptions.MissingSchema("bad"),
+        requests.exceptions.InvalidSchema("bad"),
+        requests.exceptions.SSLError("cert"),
+    ],
+)
+def test_config_transport_errors_are_not_transient(error):
+    def handler(method, url, kwargs):
+        raise error
+
+    client, _ = make_client(handler=handler)
+    with pytest.raises(TapisApiError) as exc:
+        client.get_status("JOB-1", token=TOKEN)
+    assert not isinstance(exc.value, TapisTransientError)
+
+
+def test_content_decoding_error_is_transient():
+    def handler(method, url, kwargs):
+        raise requests.exceptions.ContentDecodingError("gzip")
+
+    client, _ = make_client(handler=handler)
+    with pytest.raises(TapisTransientError):
+        client.get_status("JOB-1", token=TOKEN)

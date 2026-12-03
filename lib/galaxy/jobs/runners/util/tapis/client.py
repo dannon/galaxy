@@ -35,6 +35,7 @@ import base64
 import contextlib
 import os
 import time
+import uuid
 from collections.abc import Callable
 from datetime import (
     datetime,
@@ -48,7 +49,6 @@ from typing import (
 from urllib.parse import quote
 
 import requests
-from requests_toolbelt import MultipartEncoder
 
 from galaxy.util.requests import RetrySession
 
@@ -58,7 +58,78 @@ __all__ = ("TapisApiError", "TapisClient", "TapisTransientError")
 # polls; it must not be read as a permanent failure of the job.
 _TRANSIENT_STATUSES = frozenset({401, 429})
 _TRANSPORT_ERRORS = (requests.exceptions.RequestException, ConnectionError, TimeoutError)
+_TRANSIENT_TRANSPORT_ERRORS = (
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+    requests.exceptions.ContentDecodingError,
+    ConnectionError,
+    TimeoutError,
+)
 _DOWNLOAD_CHUNK_SIZE = 1024 * 1024
+
+
+def _transport_error(exc: Exception) -> TapisApiError:
+    """Classify a transport failure; only ones that can clear on their own are transient.
+
+    Config-type failures (bad URL, TLS verification) would otherwise keep a job
+    watched forever. Type name only in the message: request exception text can
+    embed the URL and headers.
+    """
+    message = f"transport error: {type(exc).__name__}"
+    # SSLError subclasses ConnectionError in requests but is a configuration problem.
+    if isinstance(exc, _TRANSIENT_TRANSPORT_ERRORS) and not isinstance(exc, requests.exceptions.SSLError):
+        return TapisTransientError(0, message)
+    return TapisApiError(0, message)
+
+
+class _MultipartFileBody:
+    """File-like multipart/form-data body for one file, read lazily.
+
+    Exposes ``read`` and ``__len__`` so requests sends a Content-Length rather
+    than chunked encoding, without buffering the file.
+    """
+
+    def __init__(self, filename: str, fileobj: Any):
+        boundary = uuid.uuid4().hex
+        self.content_type = f"multipart/form-data; boundary={boundary}"
+        safe_name = filename.replace('"', "%22").replace("\r", "").replace("\n", "")
+        preamble = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode()
+        epilogue = f"\r\n--{boundary}--\r\n".encode()
+        file_size = os.fstat(fileobj.fileno()).st_size
+        self._fileobj = fileobj
+        self._parts: list[bytes] = [preamble]
+        self._epilogue = epilogue
+        self._file_done = False
+        self._length = len(preamble) + file_size + len(epilogue)
+
+    def __len__(self) -> int:
+        return self._length
+
+    def read(self, size: int = -1) -> bytes:
+        out = b""
+        while size < 0 or len(out) < size:
+            if self._parts:
+                chunk = self._parts.pop(0)
+            elif not self._file_done:
+                want = _DOWNLOAD_CHUNK_SIZE if size < 0 else size - len(out)
+                chunk = self._fileobj.read(want)
+                if not chunk:
+                    self._file_done = True
+                    self._parts.append(self._epilogue)
+                    continue
+            else:
+                break
+            if size >= 0 and len(out) + len(chunk) > size:
+                keep = size - len(out)
+                self._parts.insert(0, chunk[keep:])
+                chunk = chunk[:keep]
+            out += chunk
+        return out
 
 
 class TapisApiError(Exception):
@@ -157,9 +228,15 @@ class TapisClient:
         try:
             resp = getattr(self._get_session(), method)(self._url(path), **kwargs)
         except _TRANSPORT_ERRORS as exc:
-            # Type name only: request exception text can embed the URL and headers.
-            raise TapisTransientError(0, f"transport error: {type(exc).__name__}") from exc
-        self._check(resp)
+            raise _transport_error(exc) from exc
+        try:
+            self._check(resp)
+        except TapisApiError:
+            # A streamed response holds its pooled connection until closed.
+            close = getattr(resp, "close", None)
+            if close is not None:
+                close()
+            raise
         return resp
 
     @staticmethod
@@ -181,7 +258,11 @@ class TapisClient:
 
     @staticmethod
     def _unwrap(resp: Any) -> Any:
-        payload = resp.json()
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            # A 2xx with an HTML or truncated body is a proxy/gateway hiccup.
+            raise TapisTransientError(resp.status_code, "invalid JSON in response") from exc
         if isinstance(payload, dict):
             return payload.get("result")
         return payload
@@ -380,7 +461,7 @@ class TapisClient:
                 for chunk in resp.iter_content(chunk_size=_DOWNLOAD_CHUNK_SIZE):
                     fh.write(chunk)
         except _TRANSPORT_ERRORS as exc:
-            raise TapisTransientError(0, f"transport error: {type(exc).__name__}") from exc
+            raise _transport_error(exc) from exc
         finally:
             close = getattr(resp, "close", None)
             if close is not None:
@@ -390,15 +471,18 @@ class TapisClient:
         """Streaming counterpart of :meth:`files_upload` for large local files."""
         filename = path.rstrip("/").rsplit("/", 1)[-1] or "upload"
         with open(local_path, "rb") as fh:
-            # MultipartEncoder reads the file lazily and sets Content-Length, so
-            # nothing is buffered whole (requests' own ``files=`` reads it all).
-            encoder = MultipartEncoder(fields={"file": (filename, fh, "application/octet-stream")})
+            # requests' own ``files=`` reads the whole file into memory, so send a
+            # lazily-read body with a known length instead. RetrySession's urllib3
+            # Retry does not retry POST after the request is sent (POST is not in
+            # its default allowed methods), so this single-pass body is never
+            # replayed exhausted; the Pulsar layer retries a whole upload instead.
+            body = _MultipartFileBody(filename, fh)
             self._request(
                 "post",
                 f"/v3/files/ops/{self._seg(system_id)}/{self._seg(path)}",
                 token=token,
-                data=encoder,
-                headers={"Content-Type": encoder.content_type},
+                data=body,
+                headers={"Content-Type": body.content_type},
             )
 
     # -- files permissions ----------------------------------------------
