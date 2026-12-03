@@ -112,6 +112,10 @@ _CLIENT_DEFAULTS = {
 
 
 TRANSIENT_QUEUE_FAILURE = "Tapis was unreachable while preparing this job; try again."
+OUTPUTS_TO_WORKING_DIRECTORY_FAILURE = (
+    "This Galaxy's Tapis destination sets outputs_to_working_directory, which the Tapis Pulsar runner "
+    "can't collect outputs from. Please contact the Galaxy administrator."
+)
 
 # Besides the job's own Pulsar directory, what a container may bind on any execution system.
 DEFAULT_BIND_PREFIXES = ("/cvmfs", "/tmp")
@@ -189,6 +193,9 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         dependency_resolution="none",
         remote_metadata="false",
         remote_container_handling="false",
+        # With rewrite_parameters, Pulsar maps an output under Galaxy's job directory to the
+        # remote working/, but only collects outputs from the remote outputs/.
+        outputs_to_working_directory="false",
         url=PARAMETER_SPECIFICATION_IGNORED,
         private_token=PARAMETER_SPECIFICATION_IGNORED,
     )
@@ -295,6 +302,12 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         if job_wrapper.get_state() != model.Job.states.QUEUED:
             # As prepare_job's guard: a deleted job must not be adopted, nor Tapis asked about it.
             super().queue_job(job_wrapper)
+            return
+        if asbool(job_wrapper.job_destination.params.get("outputs_to_working_directory", False)):
+            # destination_defaults turns it off unless a destination asks for it; Galaxy would then
+            # finish the job ok with an empty dataset (see the comment on the default).
+            log.error("(%s) Tapis Pulsar destination sets outputs_to_working_directory", job_wrapper.job_id)
+            self._queue_fail_job(job_wrapper, OUTPUTS_TO_WORKING_DIRECTORY_FAILURE)
             return
         job = job_wrapper.get_job()
         try:

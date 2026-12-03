@@ -301,6 +301,46 @@ class TestPulsarTapisLocalIntegration(PulsarTapisLocalTestCase):
             assert FAKE_ACCESS_TOKEN not in json.dumps(job.destination_params or {}), job.id
 
 
+class TestPulsarTapisLocalOutputsToWorkingDirectoryIntegration(PulsarTapisLocalTestCase):
+    # Set globally, it used to finish jobs ok with empty datasets: the tool wrote into the remote
+    # working/ while Galaxy collected Pulsar's empty placeholder from outputs/.
+    @classmethod
+    def handle_galaxy_config_kwds(cls, config):
+        super().handle_galaxy_config_kwds(config)
+        config["outputs_to_working_directory"] = True
+
+    def test_output_content_reaches_galaxy(self):
+        with self.dataset_populator.test_history() as history_id:
+            dataset = self.dataset_populator.new_dataset(history_id, content="real output\n", wait=True)
+            response = self.dataset_populator.run_tool(
+                "cat1", {"input1": {"src": "hda", "id": dataset["id"]}}, history_id
+            )
+            job_id = response["jobs"][0]["id"]
+            self.dataset_populator.wait_for_job(job_id, assert_ok=True)
+            content = self.dataset_populator.get_history_dataset_content(history_id, dataset=response["outputs"][0])
+            assert content == "real output\n"
+            output = self.dataset_populator.get_history_dataset_details(history_id, dataset=response["outputs"][0])
+            # The tool wrote into the remote outputs/, the only place Pulsar collects outputs from.
+            remote_output = os.path.join(
+                self.jobs_directory,
+                str(self._app.security.decode_id(job_id)),
+                "outputs",
+                f"dataset_{output['uuid']}.dat",
+            )
+            with open(remote_output) as fh:
+                assert fh.read() == "real output\n"
+
+    def test_never_written_output(self):
+        # The runner's default keeps outputs out of the working directory, so as without the setting:
+        # Pulsar's touched placeholder comes back and the job is ok with an empty dataset.
+        with self.dataset_populator.test_history() as history_id:
+            response = self.dataset_populator.run_tool("conditional_name_digit_suffix", {}, history_id)
+            job_id = response["jobs"][0]["id"]
+            self.dataset_populator.wait_for_job(job_id, assert_ok=True)
+            output = self.dataset_populator.get_history_dataset_details(history_id, dataset=response["outputs"][0])
+            assert output["file_size"] == 0
+
+
 class TestPulsarTapisLocalRestartIntegration(PulsarTapisLocalTestCase):
     def test_job_survives_galaxy_restart(self):
         history_id = self.dataset_populator.new_history()

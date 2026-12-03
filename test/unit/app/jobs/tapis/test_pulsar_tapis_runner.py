@@ -235,6 +235,7 @@ def test_destination_defaults():
         "dependency_resolution": "none",
         "remote_metadata": "false",
         "remote_container_handling": "false",
+        "outputs_to_working_directory": "false",
         "url": PARAMETER_SPECIFICATION_IGNORED,
         "private_token": PARAMETER_SPECIFICATION_IGNORED,
     }
@@ -514,6 +515,7 @@ def test_identity_never_persisted(tmp_path, monkeypatch):
         "dependency_resolution",
         "remote_metadata",
         "remote_container_handling",
+        "outputs_to_working_directory",
     }
     assert destination.params["rewrite_parameters"] == "true"
     assert runner.monitor_queue.get_nowait().job_id == TAPIS_UUID
@@ -739,6 +741,36 @@ def test_token_failure_fails_job_readably(tmp_path, token_error, resolver_error,
     assert kwds == {}
     assert runner.work_queue.empty()
     assert tapis.calls == []
+
+
+@pytest.mark.parametrize("value", [True, "true", "True"])
+def test_explicit_outputs_to_working_directory_fails_job_readably(tmp_path, value):
+    job_wrapper = _queued_job_wrapper(tmp_path, {"outputs_to_working_directory": value})
+    tapis = FakeTapisClient()
+    runner = _runner(tapis=tapis)
+    prepared = _record_prepared_jobs(runner)
+
+    runner.queue_job(job_wrapper)
+
+    # Pulsar would collect nothing from where the tool writes, so the job must not run.
+    method, job_state = runner.work_queue.get_nowait()
+    assert method == runner.fail_job
+    assert "outputs_to_working_directory" in job_state.fail_message
+    assert prepared == []
+    assert tapis.calls == []
+
+
+@pytest.mark.parametrize("value", [False, "false", None])
+def test_outputs_to_working_directory_off_still_queues(tmp_path, value):
+    destination = {} if value is None else {"outputs_to_working_directory": value}
+    job_wrapper = _queued_job_wrapper(tmp_path, destination)
+    runner = _runner()
+    prepared = _record_prepared_jobs(runner)
+
+    runner.queue_job(job_wrapper)
+
+    assert prepared == [job_wrapper]
+    assert job_wrapper.job_destination.params["outputs_to_working_directory"] in (False, "false")
 
 
 @pytest.mark.parametrize(
