@@ -292,6 +292,16 @@ def test_launch_job_type_fork_override():
     assert validate_submit_request(request) == []
 
 
+def test_launch_passes_memory_through():
+    tapis, client = _client(params=_params(tapis_job_params={"memoryMB": "4096"}))
+
+    _launch(client)
+
+    request = tapis.submits[0]
+    assert request["memoryMB"] == 4096
+    assert validate_submit_request(request) == []
+
+
 def test_launch_batch_without_queue_sends_none():
     tapis, client = _client(params=_params(tapis_job_params={}))
 
