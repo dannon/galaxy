@@ -312,26 +312,19 @@ class TapisClient:
         self._request("post", f"/v3/jobs/{quote(uuid, safe='')}/share", token=token, json_body=body)
 
     def search_jobs_by_tag(self, tag: str, *, token: str) -> list[dict[str, Any]]:
-        # Tag-based reconciliation of orphaned submissions (design doc, Submit
-        # idempotency). Uses the documented POST /v3/jobs/search mechanism with an
-        # SQL-like ``search`` condition list rather than a made-up GET operator.
-        #
-        # TODO(live-tenant): the exact operator for matching a value inside the
-        # ``tags`` array is NOT captured in the Tapis v3 OpenAPI spec (Jobs search
-        # is freeform). ``.in.`` is the documented list-membership operator;
-        # confirm against a real tenant whether ``tags.in.<tag>`` (or
-        # ``.contains.``) is correct, and whether the monitoring identity needs
-        # ``listType=SHARED_JOBS`` to see jobs it was only JOB_HISTORY-shared on.
-        # Errors propagate deliberately. An empty list means "searched, found
-        # nothing", which callers read as permission to submit; collapsing a failed
-        # search into [] would assert that no prior job exists when we do not know,
-        # producing the duplicate submission the search was meant to prevent. The
-        # caller must distinguish "no match" from "could not tell" and fail closed.
+        # Verified against cfde: the POST form ({"search": ["tags.in.<tag>"]}) is
+        # rejected with JOBS_SEARCH_ERROR, while GET with a ``tags.in`` query
+        # parameter matches exact list membership. requests URL-encodes the ':' in
+        # the tag. MY_JOBS is the caller's own jobs, and the select covers what the
+        # reconcilers read (uuid, status, tags).
+        # Errors propagate deliberately: an empty list means "searched, found
+        # nothing", which callers read as permission to submit, so a failed search
+        # must not look like one.
         resp = self._request(
-            "post",
+            "get",
             "/v3/jobs/search",
             token=token,
-            json_body={"search": [f"tags.in.{tag}"]},
+            params={"tags.in": tag, "listType": "MY_JOBS", "select": "uuid,name,status,tags,created"},
         )
         return self._unwrap(resp) or []
 
