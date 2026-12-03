@@ -349,8 +349,19 @@ def load_token_map(value: str | None) -> dict[str, Any]:
         return {}
     if os.path.exists(value):
         with open(value) as fh:
-            return cast(dict[str, Any], json.load(fh))
-    return cast(dict[str, Any], json.loads(value))
+            mapping = cast(dict[str, Any], json.load(fh))
+    else:
+        mapping = cast(dict[str, Any], json.loads(value))
+    for entry in mapping.values():
+        if isinstance(entry, dict) and isinstance(entry.get("access_token"), str):
+            entry["access_token"] = entry["access_token"].strip()
+    return mapping
+
+
+def require_header_safe_token(token: str) -> None:
+    """Refuse a token that can't be sent as an HTTP header value; the error never quotes it."""
+    if not token or any(char.isspace() or not char.isprintable() for char in token):
+        raise TapisTokenError(TapisTokenError.NO_TOKEN, "access token contains whitespace or control characters")
 
 
 class RunnerTrans:
