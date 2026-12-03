@@ -369,3 +369,58 @@ def test_launch_submit_without_uuid_is_api_error(response):
         _launch(client)
 
     assert "SENTINEL_TOKEN" not in str(excinfo.value)
+
+
+class LostResponseTapisClient(RecordingTapisClient):
+    """Tapis accepts the job, then the response never arrives."""
+
+    def __init__(self, accepted=True, search_error=None, **kwds):
+        super().__init__(submit_error=TapisTransientError(0, "transport error: ReadTimeout"), **kwds)
+        self.accepted = accepted
+        self.search_error = search_error
+        self.jobs: dict[str, dict[str, Any]] = {}
+
+    def submit_job(self, request, *, token):
+        if self.accepted:
+            self.jobs[TAPIS_UUID] = {
+                "uuid": TAPIS_UUID,
+                "status": "PENDING",
+                "tags": request["tags"],
+                "execSystemExecDir": request["execSystemExecDir"],
+            }
+        return super().submit_job(request, token=token)
+
+    def search_jobs_by_tag(self, tag, *, token):
+        self.calls.append(("search", tag))
+        if self.search_error:
+            raise self.search_error
+        return [{"uuid": uuid} for uuid, job in self.jobs.items() if tag in job["tags"]]
+
+    def get_job(self, uuid, *, token):
+        self.calls.append(("get_job", uuid))
+        return self.jobs[uuid]
+
+
+def test_launch_whose_response_was_lost_watches_the_job_tapis_accepted():
+    tapis, client = _client(tapis=LostResponseTapisClient())
+
+    assert _launch(client).external_id == TAPIS_UUID
+    assert [call for call in tapis.calls if call[0] == "submit"] == [("submit",)]
+
+
+@pytest.mark.parametrize(
+    "tapis",
+    [
+        LostResponseTapisClient(accepted=False),
+        LostResponseTapisClient(search_error=TapisTransientError(503, "service unavailable")),
+    ],
+    ids=["not-accepted", "search-fails"],
+)
+def test_launch_whose_response_was_lost_without_a_job_is_a_transport_error(tapis):
+    tapis, client = _client(tapis=tapis)
+
+    with pytest.raises(PulsarClientTransportError) as excinfo:
+        _launch(client)
+
+    assert "ReadTimeout" in str(excinfo.value)
+    assert [call for call in tapis.calls if call[0] == "submit"] == [("submit",)]
