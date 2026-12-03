@@ -5,6 +5,7 @@ local filesystem and runs the far-side wrapper with bash, so everything the wrap
 ``pulsar-submit`` and the status writer do happens for real.
 """
 
+import json
 import os
 import string
 import sys
@@ -199,6 +200,26 @@ class TestPulsarTapisLocalIntegration(PulsarTapisLocalTestCase):
             )
             assert "Tapis job CANCELLED without a Pulsar status file" in output["misc_info"]
             self._assert_runner_still_works(history_id)
+
+    def test_resubmitted_job_reruns_in_its_own_directory(self):
+        with self.dataset_populator.test_history() as history_id:
+            # Exits 4 under pulsar_tapis_tool_error, then is resubmitted to an environment where it exits 0.
+            response = self.dataset_populator.run_tool("exit_code_from_env", {"input": 5}, history_id)
+            job_id = response["jobs"][0]["id"]
+            self.dataset_populator.wait_for_job(job_id, assert_ok=True)
+            job = self._job(job_id)
+            assert job["exit_code"] == 0
+            sa_session = self._app.model.session
+            model_job = sa_session.get(model.Job, self._app.security.decode_id(job_id))
+            assert model_job is not None
+            sa_session.refresh(model_job)
+            assert model_job.resubmission_count == 1
+            # Same Galaxy job id, so same Pulsar directory: Galaxy must have read the second attempt's verdict.
+            status_path = os.path.join(self.jobs_directory, str(model_job.id), "_tapis", "full_status.json")
+            with open(status_path) as status_file:
+                assert json.load(status_file)["tapis_job_uuid"] == job["external_id"]
+            content = self.dataset_populator.get_history_dataset_content(history_id, dataset=response["outputs"][0])
+            assert content == "Hello\n"
 
     def test_cancelled_outside_galaxy(self):
         with self.dataset_populator.test_history() as history_id:
