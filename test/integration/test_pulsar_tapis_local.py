@@ -7,10 +7,13 @@ local filesystem and runs the far-side wrapper with bash, so everything the wrap
 
 import json
 import os
+import shutil
 import string
 import sys
 import tempfile
 import time
+
+from sqlalchemy import select
 
 from galaxy import model
 from galaxy.jobs.runners.pulsar_tapis import PulsarTapisJobRunner
@@ -39,6 +42,7 @@ class PulsarTapisLocalTestCase(integration_util.IntegrationTestCase):
     framework_tool_and_types = True
     dataset_populator: DatasetPopulator
     jobs_directory: str
+    job_config_path: str
 
     def setUp(self) -> None:
         super().setUp()
@@ -51,11 +55,21 @@ class PulsarTapisLocalTestCase(integration_util.IntegrationTestCase):
         # a restart passes the saved config back in, and a recovered job must find the one it ran in.
         if not str(config.get("job_config_file", "")).endswith(JOB_CONFIG_SUFFIX):
             cls.jobs_directory = os.path.realpath(tempfile.mkdtemp(prefix="pulsar_tapis_local_"))
-            config["job_config_file"] = _render_job_config(cls.jobs_directory)
+            cls.job_config_path = _render_job_config(cls.jobs_directory)
+            config["job_config_file"] = cls.job_config_path
         config["enable_celery_tasks"] = False
         config["metadata_strategy"] = "directory"
         config["retry_metadata_internally"] = False
         config["cleanup_job"] = "never"
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            super().tearDownClass()
+        finally:
+            shutil.rmtree(cls.jobs_directory, ignore_errors=True)
+            if os.path.exists(cls.job_config_path):
+                os.unlink(cls.job_config_path)
 
     def _runner(self) -> PulsarTapisJobRunner:
         dispatcher = self._app.job_manager.job_handler.dispatcher
@@ -86,11 +100,12 @@ class PulsarTapisLocalTestCase(integration_util.IntegrationTestCase):
     def _start_sleeping_job(self, history_id: str, sleep_time: int = 60) -> tuple[str, str, dict]:
         """A running job, as Galaxy and Tapis both see it: (Galaxy job id, Tapis uuid, run response)."""
         dataset = self.dataset_populator.new_dataset(history_id, content="sleepy\n", wait=True)
-        response = self.dataset_populator.run_tool(
-            "cat_data_and_sleep",
-            {"input1": {"src": "hda", "id": dataset["id"]}, "sleep_time": sleep_time},
-            history_id,
+        return self._start_running_job(
+            history_id, "cat_data_and_sleep", {"input1": {"src": "hda", "id": dataset["id"]}, "sleep_time": sleep_time}
         )
+
+    def _start_running_job(self, history_id: str, tool_id: str, inputs: dict) -> tuple[str, str, dict]:
+        response = self.dataset_populator.run_tool(tool_id, inputs, history_id)
         job_id = response["jobs"][0]["id"]
         state = self.dataset_populator.wait_for_job(job_id, ok_states=["running"])
         assert state == "running", self._job(job_id)
@@ -117,6 +132,25 @@ class TestPulsarTapisLocalIntegration(PulsarTapisLocalTestCase):
             self.dataset_populator.wait_for_job(response["jobs"][0]["id"], assert_ok=True)
             content = self.dataset_populator.get_history_dataset_content(history_id, dataset=response["outputs"][0])
             assert content == ""
+
+    def test_never_written_output(self):
+        # The tool only echoes; Pulsar's touch_outputs leaves an empty file for its declared output.
+        with self.dataset_populator.test_history() as history_id:
+            response = self.dataset_populator.run_tool("conditional_name_digit_suffix", {}, history_id)
+            job_id = response["jobs"][0]["id"]
+            # As with any runner: a tool that exits 0 without writing an output gets an empty ok dataset.
+            self.dataset_populator.wait_for_job(job_id, assert_ok=True)
+            output = self.dataset_populator.get_history_dataset_details(history_id, dataset=response["outputs"][0])
+            assert output["file_size"] == 0
+            remote_output = os.path.join(
+                self.jobs_directory,
+                str(self._app.security.decode_id(job_id)),
+                "outputs",
+                f"dataset_{output['uuid']}.dat",
+            )
+            # The far side made it, so the collection fetched a file instead of skipping a missing one.
+            assert os.path.isfile(remote_output)
+            assert os.path.getsize(remote_output) == 0
 
     def test_exit_code_from_file(self):
         with self.dataset_populator.test_history() as history_id:
@@ -155,10 +189,17 @@ class TestPulsarTapisLocalIntegration(PulsarTapisLocalTestCase):
             first = self.dataset_populator.new_dataset(history_id, content="first\n", wait=True)
             second = self.dataset_populator.new_dataset(history_id, content="second\n", wait=True)
             responses = [
-                self.dataset_populator.run_tool("cat1", {"input1": {"src": "hda", "id": dataset["id"]}}, history_id)
+                self.dataset_populator.run_tool(
+                    "cat_data_and_sleep", {"input1": {"src": "hda", "id": dataset["id"]}, "sleep_time": 10}, history_id
+                )
                 for dataset in (first, second)
             ]
             job_ids = [response["jobs"][0]["id"] for response in responses]
+            for job_id in job_ids:
+                assert self.dataset_populator.wait_for_job(job_id, ok_states=["running"]) == "running"
+            uuids = [self._job(job_id)["external_id"] for job_id in job_ids]
+            assert len(set(uuids)) == 2
+            assert [self._tapis_status(uuid) for uuid in uuids] == ["RUNNING", "RUNNING"]
             for job_id in job_ids:
                 self.dataset_populator.wait_for_job(job_id, assert_ok=True)
             contents = [
@@ -166,13 +207,12 @@ class TestPulsarTapisLocalIntegration(PulsarTapisLocalTestCase):
                 for response in responses
             ]
             assert contents == ["first\n", "second\n"]
-            uuids = {self._job(job_id)["external_id"] for job_id in job_ids}
-            assert len(uuids) == 2
-            job_directories = {
-                os.path.join(self.jobs_directory, str(self._app.security.decode_id(job_id))) for job_id in job_ids
+            persistence_directories = {
+                os.path.join(self.jobs_directory, str(self._app.security.decode_id(job_id)), "_tapis", "persist")
+                for job_id in job_ids
             }
-            assert len(job_directories) == 2
-            assert all(os.path.isdir(os.path.join(directory, "_tapis")) for directory in job_directories)
+            assert len(persistence_directories) == 2
+            assert all(os.path.isdir(directory) for directory in persistence_directories)
 
     def test_kill_running_job(self):
         with self.dataset_populator.test_history() as history_id:
@@ -214,7 +254,7 @@ class TestPulsarTapisLocalIntegration(PulsarTapisLocalTestCase):
             assert model_job is not None
             sa_session.refresh(model_job)
             assert model_job.resubmission_count == 1
-            # Same Galaxy job id, so same Pulsar directory: Galaxy must have read the second attempt's verdict.
+            # Same Galaxy job id, so same Pulsar directory: the status file there is the second attempt's.
             status_path = os.path.join(self.jobs_directory, str(model_job.id), "_tapis", "full_status.json")
             with open(status_path) as status_file:
                 assert json.load(status_file)["tapis_job_uuid"] == job["external_id"]
@@ -223,9 +263,12 @@ class TestPulsarTapisLocalIntegration(PulsarTapisLocalTestCase):
 
     def test_cancelled_outside_galaxy(self):
         with self.dataset_populator.test_history() as history_id:
-            job_id, uuid, response = self._start_sleeping_job(history_id)
+            # A profiled tool, so only the synthesized exit code -- not stderr -- can fail it.
+            job_id, uuid, response = self._start_running_job(history_id, "galaxy_json_sleep", {"sleep_time": 60})
             self._tapis().cancel_job(uuid, token=FAKE_ACCESS_TOKEN)
             assert self.dataset_populator.wait_for_job(job_id) == "error", self._job(job_id)
+            job = self._job(job_id)
+            assert job["exit_code"] not in (None, 0)
             output = self.dataset_populator.get_history_dataset_details(
                 history_id, dataset=response["outputs"][0], assert_ok=False
             )
@@ -233,11 +276,27 @@ class TestPulsarTapisLocalIntegration(PulsarTapisLocalTestCase):
             assert "Tapis job CANCELLED without a Pulsar status file" in output["misc_info"]
             self._assert_runner_still_works(history_id)
 
+    def test_fake_token_never_leaves_galaxy(self):
+        with self.dataset_populator.test_history() as history_id:
+            self._assert_runner_still_works(history_id)
+        token = FAKE_ACCESS_TOKEN.encode()
+        for root, _, files in os.walk(self.jobs_directory):
+            for name in files:
+                path = os.path.join(root, name)
+                if os.path.isfile(path):
+                    with open(path, "rb") as fh:
+                        assert token not in fh.read(), path
+        jobs = self._app.model.session.scalars(select(model.Job)).all()
+        assert jobs
+        for job in jobs:
+            assert FAKE_ACCESS_TOKEN not in json.dumps(job.destination_params or {}), job.id
+
 
 class TestPulsarTapisLocalRestartIntegration(PulsarTapisLocalTestCase):
     def test_job_survives_galaxy_restart(self):
         history_id = self.dataset_populator.new_history()
-        job_id, uuid, response = self._start_sleeping_job(history_id, sleep_time=15)
+        job_id, uuid, response = self._start_sleeping_job(history_id, sleep_time=20)
+        assert self._tapis_status(uuid) == "RUNNING"
         self.restart()
         self.dataset_populator = DatasetPopulator(self.galaxy_interactor)
         self.dataset_populator.wait_for_job(job_id, assert_ok=True)
