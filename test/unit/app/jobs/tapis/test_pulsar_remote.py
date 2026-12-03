@@ -76,6 +76,14 @@ def test_wrapper_sets_pythonpath_when_given():
 
 
 def test_wrapper_ignores_submit_exit_code(tmp_path):
+    # The status file decides, whatever pulsar-submit exits with.
+    _, wrapper = _make_job(
+        tmp_path / "grumbled",
+        submit_body="echo submit grumbled; exit 3\n",
+        status_body='echo \'{"status": "complete"}\' > full_status.json\n',
+    )
+    assert _run_wrapper(wrapper).returncode == 0
+
     control, wrapper = _make_job(
         tmp_path,
         submit_body="echo submit failed badly; exit 0\n",
@@ -188,7 +196,8 @@ def test_wrapper_fails_when_submit_missing(tmp_path):
     control, wrapper = _make_job(tmp_path, submit_body="exit 0\n", status_body="exit 0\n")
     (tmp_path / "venv" / "bin" / "pulsar-submit").unlink()
     assert _run_wrapper(wrapper).returncode == 1
-    assert (control / pulsar_remote.WRAPPER_ERROR_FILE).exists()
+    # The reason the user sees names what went missing.
+    assert "pulsar-submit: No such file or directory" in (control / pulsar_remote.WRAPPER_ERROR_FILE).read_text()
 
 
 def _run_wrapper_with_module(wrapper: Path, module_body: str) -> subprocess.CompletedProcess:
