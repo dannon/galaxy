@@ -1206,8 +1206,9 @@ def test_scratch_cache_path_defaults_under_galaxy_data_dir(tmp_path):
     runner = PulsarTapisJobRunner(app, 1, **{**RUNNER_PARAMS, "jobs_directory": None, "scratch_cache_path": None})
     runner._init_client_manager()
 
-    assert runner.scratch_resolver is not None
-    assert runner.scratch_resolver._cache_path == str(tmp_path / "tapis_scratch_roots.json")
+    resolver: Any = runner.scratch_resolver
+    assert resolver is not None
+    assert resolver._cache_path == str(tmp_path / "tapis_scratch_roots.json")
 
 
 def test_jobs_directory_uses_the_normalized_jobs_subdir(tmp_path):

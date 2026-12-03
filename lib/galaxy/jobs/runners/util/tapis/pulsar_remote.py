@@ -6,6 +6,7 @@ contents are never collected back as job outputs.
 """
 
 import shlex
+from typing import Any
 
 CONTROL_DIR = "_tapis"
 LAUNCH_FILE = "pulsar_launch.json"
@@ -57,7 +58,7 @@ export APPTAINER_TMPDIR=/tmp APPTAINER_CACHEDIR=$SCRATCH/apptainer-cache
 """
 
 
-def render_app_config(jobs_directory: str, job_directory: str) -> dict:
+def render_app_config(jobs_directory: str, job_directory: str) -> dict[str, Any]:
     """Pulsar app config for a single job, persisting its state inside that job's directory."""
     return {
         "staging_directory": jobs_directory,

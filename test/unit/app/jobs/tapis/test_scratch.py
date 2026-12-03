@@ -1,6 +1,9 @@
 import json
 import threading
-from typing import Any
+from typing import (
+    Any,
+    cast,
+)
 
 import pytest
 
@@ -154,7 +157,7 @@ def test_bad_cached_entry_is_reprobed_and_overwritten(tmp_path, bad):
 def test_jobs_subdir_is_normalized_for_the_probe(tmp_path):
     client = FakeClient()
     resolver = ScratchRootResolver(
-        client,
+        cast(Any, client),
         tenant="cfde",
         exec_system_id="s",
         app_id="app",
