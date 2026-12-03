@@ -19,6 +19,7 @@ from typing import (
 )
 
 from pulsar.client.exceptions import PulsarClientTransportError
+from sqlalchemy.exc import SQLAlchemyError
 
 from galaxy import model
 from galaxy.jobs.runners import (
@@ -528,6 +529,9 @@ class PulsarTapisJobRunner(PulsarJobRunner):
             # Polling treats anything but a transport error as the job being over; a
             # token refresh or scratch lookup can recover, so keep watching instead.
             raise PulsarClientTransportError(transport_message=str(exc)) from None
+        except SQLAlchemyError as exc:
+            # OIDC tokens come from the user's social_auth rows; a database blip passes too.
+            raise PulsarClientTransportError(transport_message=f"database error: {type(exc).__name__}") from None
         self._token_errors.pop(job_wrapper.job_id, None)
         try:
             return self.get_identified_client(
