@@ -54,3 +54,50 @@ load it.
 
 The system `python3` on compute nodes is 3.9.7. The wrapper's last check uses
 it, so a broken venv can't report success.
+
+## Example job configuration
+
+The runner plugin, with OIDC tokens from users' linked TACC accounts:
+
+```yaml
+runners:
+    pulsar_tapis:
+        load: galaxy.jobs.runners.pulsar_tapis:PulsarTapisJobRunner
+        tapis_base_url: https://cfde.tapis.io
+        tapis_tenant: cfde
+        token_source: oidc
+        exec_system_id: dbaker-ls6
+        generic_app_id: dbaker-galaxy-runner-test
+        generic_app_version: "0.1"
+        pulsar_venv: /work/02231/dbaker/ls6/galaxy-pulsar/venv-0.16.2
+        # Each user's job directories go under $SCRATCH/<jobs_subdir>; set
+        # jobs_directory instead to put every user's under one fixed path.
+        jobs_subdir: galaxy/pulsar
+```
+
+A destination that runs tools in Apptainer containers from CVMFS:
+
+```yaml
+execution:
+    environments:
+        tapis_ls6:
+            runner: pulsar_tapis
+            singularity_enabled: true
+            singularity_cmd: apptainer
+            container_resolvers:
+                - type: mulled_singularity
+                  auto_install: false
+            singularity_volumes: "$job_directory/tool_script.sh:ro,$job_directory/inputs:ro,$job_directory/configs:ro,$job_directory/unstructured:ro,$job_directory/outputs:rw,$tool_directory:ro,$working_directory:rw,$_GALAXY_JOB_TMP_DIR:rw"
+```
+
+Set `singularity_volumes` explicitly. Galaxy's default volumes add host paths
+such as `tool-data`, which don't exist on LS6, and the runner fails any job
+whose container binds a path outside the job's own Pulsar directory, `/cvmfs`
+or `/tmp`. List other shared paths in the destination's
+`tapis_allowed_bind_prefixes`. Don't bind `$job_directory` itself: that would
+give the tool the `_tapis/` directory and its launch file.
+
+## Known limitations
+
+Interactive tools aren't supported on this runner. Galaxy stops them with
+`stop_without_failing`, and a job stopped that way collects no outputs.
