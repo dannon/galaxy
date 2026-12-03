@@ -12,11 +12,11 @@ import logging
 import os
 import re
 import threading
+from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import (
     Any,
 )
-from collections.abc import Iterator
 
 from galaxy.jobs.runners.util.tapis.client import (
     TapisClient,
