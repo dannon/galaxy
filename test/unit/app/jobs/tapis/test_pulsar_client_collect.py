@@ -2,6 +2,11 @@
 
 import pytest
 from pulsar.client.exceptions import PulsarClientTransportError
+from pulsar.client.staging.down import finish_job as pulsar_finish_job
+from pulsar.client.staging.models import (
+    ClientOutputs,
+    PulsarOutputs,
+)
 
 from galaxy.jobs.runners.util.tapis.client import (
     TapisApiError,
@@ -121,6 +126,48 @@ def test_fetch_output_transient_is_transport_error(tmp_path):
 
     with pytest.raises(PulsarClientTransportError):
         client.fetch_output(str(tmp_path / "x"), "a.dat", str(tmp_path), "transfer", "output")
+
+
+def _collect_work_dir_output(tmp_path, tapis, client):
+    """Run Pulsar's own output collection for one from_work_dir output, as Galaxy's finish_job does."""
+    local = tmp_path / "outputs" / "dataset_8.dat"
+    client_outputs = ClientOutputs(
+        working_directory=str(tmp_path / "working"),
+        output_files=[str(local)],
+        work_dir_outputs=[(str(tmp_path / "working" / "out.txt"), str(local))],
+        metadata_directory=str(tmp_path / "metadata"),
+        job_directory=str(tmp_path),
+    )
+    full_status = {"status": "complete", "returncode": 0, "outputs_directory_contents": []}
+    return pulsar_finish_job(
+        client=client,
+        cleanup_job="onsuccess",
+        job_completed_normally=True,
+        client_outputs=client_outputs,
+        pulsar_outputs=PulsarOutputs.from_status_response(full_status),
+    )
+
+
+@pytest.mark.parametrize("status", [400, 403, 0])
+def test_work_dir_output_fetch_error_fails_collection(tmp_path, status):
+    # A missing work-dir output is tolerated, so anything else must not look like one.
+    tapis, client = _client(FakeTapisClient(download_error=TapisApiError(status, "refused")))
+
+    failures = _collect_work_dir_output(tmp_path, tapis, client)
+
+    assert failures
+    assert ("download", SYSTEM, f"{JOB_DIR}/working/out.txt") in tapis.calls
+    # The remote copy is all there is, so it stays.
+    assert not [call for call in tapis.calls if call[0] == "delete"]
+
+
+def test_missing_work_dir_output_is_tolerated(tmp_path):
+    tapis, client = _client()
+
+    failures = _collect_work_dir_output(tmp_path, tapis, client)
+
+    assert failures == []
+    assert ("delete", SYSTEM, JOB_DIR) in tapis.calls
 
 
 def test_kill_and_clean():
