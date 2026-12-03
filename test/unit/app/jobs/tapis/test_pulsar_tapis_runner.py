@@ -31,6 +31,7 @@ from galaxy.jobs.runners.util.tapis.client import (
     TapisTransientError,
 )
 from galaxy.jobs.runners.util.tapis.local_client import LocalTapisClient
+from galaxy.jobs.runners.util.tapis.scratch import ScratchRootResolver
 from galaxy.jobs.runners.util.tapis.pulsar_client import (
     TapisPulsarClientManager,
     TapisPulsarJobClient,
@@ -1134,3 +1135,24 @@ def test_two_live_orphans_are_not_adopted(tmp_path):
     ((args, kwds),) = job_wrapper.fail_calls
     assert ORPHAN_UUID in args[0] and other in args[0]
     assert runner.monitor_queue.empty()
+
+
+def test_scratch_resolver_is_built_when_jobs_directory_is_unset(tmp_path):
+    cache = str(tmp_path / "scratch.json")
+    runner = PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, "jobs_directory": None, "scratch_cache_path": cache})
+    runner._init_client_manager()
+
+    assert isinstance(runner.scratch_resolver, ScratchRootResolver)
+    assert runner.scratch_resolver._cache_path == cache
+    assert runner.scratch_resolver._client is runner.client_manager.tapis_client
+    assert runner.scratch_resolver._exec_system_id == SYSTEM
+
+
+def test_scratch_cache_path_defaults_under_galaxy_data_dir(tmp_path):
+    app = _app()
+    app.config.data_dir = str(tmp_path)
+    runner = PulsarTapisJobRunner(app, 1, **{**RUNNER_PARAMS, "jobs_directory": None, "scratch_cache_path": None})
+    runner._init_client_manager()
+
+    assert runner.scratch_resolver is not None
+    assert runner.scratch_resolver._cache_path == str(tmp_path / "tapis_scratch_roots.json")
