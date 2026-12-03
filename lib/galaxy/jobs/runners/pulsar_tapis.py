@@ -195,6 +195,17 @@ class PulsarTapisJobRunner(PulsarJobRunner):
             username=user_token.tapis_username, token=user_token.access_token, jobs_directory=jobs_directory
         )
 
+    def queue_job(self, job_wrapper: "MinimalJobWrapper") -> None:
+        job = job_wrapper.get_job()
+        try:
+            self._tapis_identity(job)
+        except TapisTokenError as exc:
+            # PulsarJobRunner would fail this as a bare "Job failed"; the user can act on the reason.
+            log.info("(%s) Tapis token unavailable: %s", job_wrapper.job_id, exc)
+            job_wrapper.fail(str(exc))
+            return
+        super().queue_job(job_wrapper)
+
     def _client_params(self, job_destination_params: dict[str, Any]) -> dict[str, Any]:
         params = dict(job_destination_params.items())
         for runner_key, client_key in _CLIENT_DEFAULTS.items():
