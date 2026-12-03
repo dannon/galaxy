@@ -1633,3 +1633,26 @@ def test_database_error_finding_the_token_keeps_the_job_watched(tmp_path):
 
     assert runner.check_watched_item_state(job_state) is job_state
     assert finished == []
+
+
+def test_queue_job_resolves_the_owners_token_once(tmp_path):
+    tokens = FakeTokenSource()
+    runner = _runner(token_source=tokens)
+    clients: list[Any] = []
+
+    def prepare_job(job_wrapper, job_destination):
+        clients.append(runner.get_client_from_wrapper(job_wrapper))
+        return None, None, None, None, None, None
+
+    runner._PulsarJobRunner__prepare_job = prepare_job
+    job_wrapper = _queued_job_wrapper(tmp_path)
+
+    runner.queue_job(job_wrapper)
+
+    # An OIDC token source refreshes on each call; the preflight's identity is reused.
+    assert len(tokens.users) == 1
+    (client,) = clients
+    assert client._identity.token == TOKEN
+    # Only while that queue_job call runs.
+    runner.get_client_from_wrapper(job_wrapper)
+    assert len(tokens.users) == 2
