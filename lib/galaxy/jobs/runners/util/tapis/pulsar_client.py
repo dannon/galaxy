@@ -64,7 +64,7 @@ STATUS_SCRIPT_PATH = os.path.join(os.path.dirname(__file__), "pulsar_full_status
 DEFAULT_MANAGER = "_default_"
 # The app config's own values win over these so each job keeps its own persistence.
 _PROTECTED_APP_CONFIG_KEYS = ("staging_directory", "persistence_directory")
-_RESOURCE_KEYS = ("maxMinutes", "nodeCount", "coresPerNode")
+_RESOURCE_KEYS = ("maxMinutes", "nodeCount", "coresPerNode", "memoryMB")
 # Always sent: the generic app defaults to FORK, which runs the job on the login node.
 DEFAULT_JOB_TYPE = "BATCH"
 _JOB_TYPES = ("BATCH", "FORK")
