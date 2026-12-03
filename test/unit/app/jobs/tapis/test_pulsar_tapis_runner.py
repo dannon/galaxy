@@ -1419,3 +1419,80 @@ def test_far_side_stopping_short_fails_the_job_with_its_reason(tmp_path):
     ((args, kwds),) = job_wrapper.fail_calls
     assert "'preprocessing'" in args[0]
     assert "JSONDecodeError: Unterminated string" in kwds["tool_stderr"]
+
+
+class SwitchableTokenSource(FakeTokenSource):
+    """Fails with ``error`` while it is set."""
+
+    def get_user_token(self, user):
+        self.users.append(user)
+        if self.error:
+            raise self.error
+        return UserTapisToken(access_token=TOKEN, tapis_username=USERNAME)
+
+
+REFRESH_FAILED = TapisTokenError(TapisTokenError.REFRESH_FAILED, "requires re-authentication")
+
+
+def test_token_error_grace_defaults_to_six_hours():
+    assert _runner().tapis_params["tapis_token_error_grace"] == 21600
+
+
+def test_lasting_token_error_fails_the_job_after_the_grace(tmp_path):
+    tapis = FakeTapisClient(status="RUNNING")
+    runner, clock = _polling_runner(tapis, token_source=SwitchableTokenSource(REFRESH_FAILED))
+    runner.tapis_params["tapis_token_error_grace"] = 600
+    job_wrapper = FakeJobWrapper(tmp_path)
+    job_state = _job_state(job_wrapper)
+
+    assert runner.check_watched_item_state(job_state) is job_state
+    clock.now += 570
+    assert runner.check_watched_item_state(job_state) is job_state
+    assert job_wrapper.fail_calls == []
+
+    clock.now += 30
+    assert runner.check_watched_item_state(job_state) is None
+    ((args, _),) = job_wrapper.fail_calls
+    assert "could not be refreshed" in args[0]
+    assert TOKEN not in args[0]
+
+
+def test_token_error_grace_restarts_after_a_good_token(tmp_path):
+    tokens = SwitchableTokenSource(REFRESH_FAILED)
+    runner, clock = _polling_runner(FakeTapisClient(status="RUNNING"), token_source=tokens)
+    runner.tapis_params["tapis_token_error_grace"] = 600
+    job_wrapper = FakeJobWrapper(tmp_path)
+    job_state = _job_state(job_wrapper)
+
+    runner.check_watched_item_state(job_state)
+    clock.now += 300
+    tokens.error = None
+    assert runner.check_watched_item_state(job_state) is job_state
+    tokens.error = REFRESH_FAILED
+    clock.now += 300
+    assert runner.check_watched_item_state(job_state) is job_state
+    clock.now += 570
+    assert runner.check_watched_item_state(job_state) is job_state
+    assert job_wrapper.fail_calls == []
+
+
+def test_transient_errors_keep_a_job_watched_past_the_token_grace(tmp_path):
+    tokens = SwitchableTokenSource(TapisTransientError(503, "service unavailable"))
+    runner, clock = _polling_runner(FakeTapisClient(status="RUNNING"), token_source=tokens)
+    runner.tapis_params["tapis_token_error_grace"] = 600
+    job_wrapper = FakeJobWrapper(tmp_path)
+    job_state = _job_state(job_wrapper)
+
+    for _ in range(30):
+        assert runner.check_watched_item_state(job_state) is job_state
+        clock.now += 60
+    assert job_wrapper.fail_calls == []
+
+
+def test_expired_token_is_a_token_error(tmp_path):
+    access_token = _unsigned_jwt({"tapis/username": USERNAME, "exp": 1000})
+    token_map = json.dumps({EMAIL: {"access_token": access_token, "tapis_username": USERNAME}})
+    runner: Any = PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, "token_map": token_map})
+    runner.client_manager = TapisPulsarClientManager(cast(Any, FakeTapisClient()))
+    with pytest.raises(TapisTokenError, match="expired"):
+        runner.get_client_from_wrapper(FakeJobWrapper(tmp_path))
