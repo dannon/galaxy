@@ -436,10 +436,10 @@ class TapisClient:
                 self._download_once(system_id, path, part_path, token)
                 os.replace(part_path, local_path)
                 return
-            except TapisTransientError:
+            except BaseException as exc:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(part_path)
-                if attempt == retries:
+                if not isinstance(exc, TapisTransientError) or attempt == retries:
                     raise
                 sleep(min(2.0**attempt, 30.0))
 
