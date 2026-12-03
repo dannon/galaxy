@@ -627,7 +627,7 @@ def test_stop_job_without_external_id_does_nothing(tmp_path):
 @pytest.mark.parametrize(
     "token_error,cancel_error,level",
     [
-        (TapisTokenError(TapisTokenError.NO_LINKED_IDENTITY, "no Tapis identity"), None, logging.WARNING),
+        (TapisTokenError(TapisTokenError.NO_LINKED_IDENTITY, "no Tapis identity"), None, logging.ERROR),
         (None, TapisApiError(400, "job is already in a terminal state"), logging.WARNING),
         (None, TapisTransientError(503, "service unavailable"), logging.ERROR),
         (TapisTransientError(503, "service unavailable"), None, logging.ERROR),
@@ -1496,3 +1496,59 @@ def test_expired_token_is_a_token_error(tmp_path):
     runner.client_manager = TapisPulsarClientManager(cast(Any, FakeTapisClient()))
     with pytest.raises(TapisTokenError, match="expired"):
         runner.get_client_from_wrapper(FakeJobWrapper(tmp_path))
+
+
+def _cancel_calls(tapis):
+    return [call for call in tapis.calls if call[0] == "cancel"]
+
+
+def test_failed_cancel_is_retried_on_a_later_monitor_tick(tmp_path, caplog):
+    tapis = FakeTapisClient(cancel_error=TapisTransientError(503, "service unavailable"))
+    runner, clock = _polling_runner(tapis)
+    job_wrapper = FakeJobWrapper(tmp_path, state=model.Job.states.DELETED)
+
+    with caplog.at_level(logging.ERROR):
+        runner.stop_job(job_wrapper)
+        runner.check_watched_items()
+    assert len(_cancel_calls(tapis)) == 1
+
+    clock.now += 30
+    with caplog.at_level(logging.ERROR):
+        runner.check_watched_items()
+    assert len(_cancel_calls(tapis)) == 2
+    assert len([record for record in caplog.records if record.levelno == logging.ERROR]) == 2
+
+    tapis.cancel_error = None
+    clock.now += 30
+    runner.check_watched_items()
+    assert len(_cancel_calls(tapis)) == 3
+    clock.now += 30
+    runner.check_watched_items()
+    assert len(_cancel_calls(tapis)) == 3
+    assert TOKEN not in caplog.text
+
+
+def test_cancel_retry_stops_when_tapis_says_the_job_is_over(tmp_path):
+    tapis = FakeTapisClient(cancel_error=TapisTransientError(503, "service unavailable"))
+    runner, clock = _polling_runner(tapis)
+    runner.stop_job(FakeJobWrapper(tmp_path, state=model.Job.states.DELETED))
+
+    tapis.cancel_error = TapisApiError(400, "job is already in a terminal state")
+    for _ in range(3):
+        clock.now += 30
+        runner.check_watched_items()
+    assert len(_cancel_calls(tapis)) == 2
+
+
+def test_cancel_retry_gives_up_after_an_hour(tmp_path, caplog):
+    tapis = FakeTapisClient(cancel_error=TapisTransientError(503, "service unavailable"))
+    runner, clock = _polling_runner(tapis)
+    runner.stop_job(FakeJobWrapper(tmp_path, state=model.Job.states.DELETED))
+
+    with caplog.at_level(logging.ERROR):
+        for _ in range(200):
+            clock.now += 30
+            runner.check_watched_items()
+    # Once a poll interval for an hour from the first try, then no more.
+    assert len(_cancel_calls(tapis)) == 3600 // 30
+    assert "giving up" in caplog.text
