@@ -228,7 +228,8 @@ class TapisClient:
         try:
             resp = getattr(self._get_session(), method)(self._url(path), **kwargs)
         except _TRANSPORT_ERRORS as exc:
-            raise _transport_error(exc) from exc
+            # Not chained: a requests exception's text can quote the URL and headers.
+            raise _transport_error(exc) from None
         try:
             self._check(resp)
         except TapisApiError:
@@ -454,7 +455,7 @@ class TapisClient:
                 for chunk in resp.iter_content(chunk_size=_DOWNLOAD_CHUNK_SIZE):
                     fh.write(chunk)
         except _TRANSPORT_ERRORS as exc:
-            raise _transport_error(exc) from exc
+            raise _transport_error(exc) from None
         finally:
             close = getattr(resp, "close", None)
             if close is not None:

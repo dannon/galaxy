@@ -53,6 +53,7 @@ from galaxy.jobs.runners.util.tapis.testing import FakeTokenSource
 from galaxy.jobs.runners.util.tapis.tokens import (
     load_token_map,
     OIDCTokenSource,
+    require_header_safe_token,
     RunnerTrans,
     StaticMapTokenSource,
     TapisTokenError,
@@ -288,6 +289,7 @@ class PulsarTapisJobRunner(PulsarJobRunner):
     def _tapis_identity(self, job: model.Job) -> TapisIdentity:
         """Who the job runs as and where its Pulsar directories live; never stored anywhere."""
         user_token = self._user_token(job)
+        require_header_safe_token(user_token.access_token)
         jobs_directory = self.tapis_params["jobs_directory"]
         if not jobs_directory:
             if self.scratch_resolver is None:
@@ -302,9 +304,10 @@ class PulsarTapisJobRunner(PulsarJobRunner):
                 # Polling only keeps watching through token and transient errors, and a
                 # failed lookup (say, an unreadable cache file) shouldn't end a running job.
                 detail = str(exc).replace(user_token.access_token, "<token>")
+                # Not chained: the cause's text is exactly what was just scrubbed.
                 raise TapisTokenError(
                     SCRATCH_UNRESOLVED, f"scratch lookup failed: {type(exc).__name__}: {detail}"
-                ) from exc
+                ) from None
             jobs_directory = posixpath.join(scratch, normalize_jobs_subdir(self.tapis_params["jobs_subdir"]))
         return TapisIdentity(
             username=user_token.tapis_username, token=user_token.access_token, jobs_directory=jobs_directory
@@ -489,7 +492,7 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         except (TapisTokenError, TapisTransientError) as exc:
             # Polling treats anything but a transport error as the job being over; a
             # token refresh or scratch lookup can recover, so keep watching instead.
-            raise PulsarClientTransportError(transport_message=str(exc)) from exc
+            raise PulsarClientTransportError(transport_message=str(exc)) from None
         try:
             return self.get_client(
                 job_state.job_destination.params,
