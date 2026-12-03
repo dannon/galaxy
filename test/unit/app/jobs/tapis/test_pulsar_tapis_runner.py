@@ -741,6 +741,39 @@ def test_token_failure_fails_job_readably(tmp_path, token_error, resolver_error,
 
 
 @pytest.mark.parametrize(
+    "token_error,resolver_error,expected",
+    [
+        (TapisTransientError(503, "token endpoint unavailable"), None, "Tapis was unreachable"),
+        (None, TapisTransientError(0, "connection reset"), "Tapis was unreachable"),
+        (RuntimeError("token_source 'oidc' needs OIDC enabled in this Galaxy (enable_oidc)"), None, "enable_oidc"),
+    ],
+    ids=["token-transient", "resolver-transient", "oidc-off"],
+)
+def test_identity_failure_goes_through_fail_job(tmp_path, token_error, resolver_error, expected):
+    destination = {"tapis_job_params": {"maxMinutes": 10}}
+    job_wrapper = _queued_job_wrapper(tmp_path, destination)
+    tapis = FakeTapisClient()
+    runner = _runner(
+        tapis=tapis,
+        token_source=FakeTokenSource(token_error),
+        resolver=FakeResolver(resolver_error),
+        jobs_directory=None,
+    )
+
+    runner.queue_job(job_wrapper)
+
+    # Through fail_job, with the job's real destination, so its resubmit rules can apply.
+    assert job_wrapper.fail_calls == []
+    method, job_state = runner.work_queue.get_nowait()
+    assert method == runner.fail_job
+    assert job_state.job_wrapper is job_wrapper
+    assert job_state.job_destination is job_wrapper.job_destination
+    assert expected in job_state.fail_message
+    assert TOKEN not in job_state.fail_message
+    assert tapis.calls == []
+
+
+@pytest.mark.parametrize(
     "system",
     [
         {"effectiveUserId": "galaxy"},

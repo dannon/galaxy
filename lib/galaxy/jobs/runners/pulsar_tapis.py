@@ -103,6 +103,8 @@ _CLIENT_DEFAULTS = {
 }
 
 
+TRANSIENT_QUEUE_FAILURE = "Tapis was unreachable while preparing this job; try again."
+
 # Besides the job's own Pulsar directory, what a container may bind on any execution system.
 DEFAULT_BIND_PREFIXES = ("/cvmfs", "/tmp")
 
@@ -270,6 +272,17 @@ class PulsarTapisJobRunner(PulsarJobRunner):
             log.info("(%s) Tapis token unavailable: %s", job_wrapper.job_id, exc)
             job_wrapper.fail(token_error_message(exc))
             return
+        except TapisTransientError as exc:
+            log.warning("(%s) Tapis unreachable while queueing: %s", job_wrapper.job_id, exc)
+            self._queue_fail_job(job_wrapper, TRANSIENT_QUEUE_FAILURE)
+            return
+        except RuntimeError as exc:
+            log.error("(%s) Tapis Pulsar runner is misconfigured: %s", job_wrapper.job_id, exc)
+            self._queue_fail_job(
+                job_wrapper,
+                f"This Galaxy's Tapis destination is misconfigured ({exc}). Please contact the Galaxy administrator.",
+            )
+            return
         exec_system_id = self._client_params(job_wrapper.job_destination.params).get("exec_system_id")
         if exec_system_id and exec_system_id not in self._per_user_systems:
             try:
@@ -282,6 +295,13 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         if not job.job_runner_external_id and self._adopt_unrecorded_job(job_wrapper, identity):
             return
         super().queue_job(job_wrapper)
+
+    def _queue_fail_job(self, job_wrapper: "MinimalJobWrapper", message: str) -> None:
+        # As PulsarJobRunner fails a job it couldn't prepare: fail_job keeps the job's own
+        # destination, so its resubmit rules still apply.
+        job_state = self._job_state(job_wrapper.get_job(), job_wrapper)
+        job_state.fail_message = message
+        self.work_queue.put((self.fail_job, job_state))
 
     def _adopt_unrecorded_job(self, job_wrapper: "MinimalJobWrapper", identity: TapisIdentity) -> bool:
         """Watch the Tapis job an earlier attempt to queue this one submitted but never recorded.
