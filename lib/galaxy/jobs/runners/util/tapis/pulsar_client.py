@@ -389,12 +389,23 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
             # Search results are summaries, and how Tapis matches a tag isn't pinned down;
             # the full record says which attempt and directory a job belongs to.
             job = self._tapis.get_job(str(uuid), token=token)
-            if (
-                not is_terminal(TapisJobStatus.coerce(str(job.get("status"))))
-                and wanted_tags.issubset(job.get("tags") or [])
-                and job.get("execSystemExecDir") == self._control_dir
+            if is_terminal(TapisJobStatus.coerce(str(job.get("status")))):
+                continue
+            exec_dir = job.get("execSystemExecDir")
+            if wanted_tags.issubset(job.get("tags") or []) and (
+                exec_dir and posixpath.normpath(str(exec_dir)) == posixpath.normpath(self._control_dir)
             ):
                 live.append(str(uuid))
+            else:
+                # Running, tagged for this Galaxy job, but not this attempt's: left alone, and
+                # this job is submitted again, so someone may need to look at it.
+                log.warning(
+                    "Live Tapis job %s is tagged for Galaxy job %s but not adopted (tags %s, exec dir %s)",
+                    uuid,
+                    self.job_id,
+                    job.get("tags"),
+                    exec_dir,
+                )
         if len(live) > 1:
             raise AmbiguousSubmission(live)
         return live[0] if live else None
