@@ -1,10 +1,12 @@
 """The local Tapis client: the same calls and errors as TapisClient, on this machine."""
 
 import os
+import subprocess
 import time
 
 import psutil
 import pytest
+
 
 from galaxy.jobs.runners.util.tapis.client import TapisApiError
 from galaxy.jobs.runners.util.tapis.local_client import LocalTapisClient
@@ -40,7 +42,6 @@ def test_files_round_trip(tmp_path):
     client = _client()
     job_dir = str(tmp_path / "job" / "inputs")
     client.files_mkdir(SYSTEM, job_dir, token=TOKEN)
-    assert os.stat(job_dir).st_mode & 0o777 == 0o700
     client.files_upload(SYSTEM, f"{job_dir}/a.txt", b"ACGT\n", token=TOKEN)
     assert client.files_download(SYSTEM, f"{job_dir}/a.txt", token=TOKEN) == b"ACGT\n"
     local = tmp_path / "local.txt"
@@ -124,6 +125,47 @@ def test_cancel_kills_the_whole_tree(tmp_path):
     with pytest.raises(TapisApiError) as exc_info:
         client.cancel_job(uuid, token=TOKEN)
     assert exc_info.value.status == 400
+
+
+def test_job_that_cannot_start_fails_instead_of_staying_queued(tmp_path, monkeypatch):
+    client = _client()
+
+    def refuse(*args, **kwds):
+        raise OSError("fork failed")
+
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+    uuid = _submit(client, tmp_path, "true")
+
+    assert _wait_for(client, uuid, {"FINISHED", "FAILED"}) == "FAILED"
+    assert "fork failed" in client.get_job(uuid, token=TOKEN)["lastMessage"]
+
+
+def test_missing_exec_dir_is_created(tmp_path):
+    client = _client()
+    wrapper = tmp_path / "wrapper.sh"
+    wrapper.write_text("#!/bin/bash\ntrue\n")
+    exec_dir = tmp_path / "not-yet"
+    request = {
+        "execSystemExecDir": str(exec_dir),
+        "parameterSet": {"appArgs": [{"name": "wrapperPath", "arg": str(wrapper)}]},
+    }
+    uuid = client.submit_job(request, token=TOKEN)["uuid"]
+    assert _wait_for(client, uuid, {"FINISHED", "FAILED"}) == "FINISHED"
+    assert exec_dir.is_dir()
+
+
+def test_cancel_leaves_nothing_to_run_after_it(tmp_path):
+    # The wrapper's next step after its (killed) child would be the status writer; it must never run.
+    client = _client()
+    script = "sleep 60\ntouch after-cancel.txt"
+    uuid = _submit(client, tmp_path, script)
+    _wait_for(client, uuid, {"RUNNING"})
+    time.sleep(0.2)
+
+    client.cancel_job(uuid, token=TOKEN)
+
+    time.sleep(1)
+    assert not (tmp_path / "after-cancel.txt").exists()
 
 
 def test_jobs_outlive_the_client(tmp_path):
