@@ -21,7 +21,7 @@ from galaxy.jobs.runners.util.tapis.pulsar_client import (
 JOBS_DIRECTORY = "/scratch/07/alice/galaxy/pulsar"
 JOB_ID = "42"
 JOB_DIR = f"{JOBS_DIRECTORY}/{JOB_ID}"
-SYSTEM = "dbaker-ls6"
+SYSTEM = "galaxy-ls6"
 TAPIS_UUID = "0b1e5d6c-1111-2222-3333-444455556666-007"
 TOKEN = "SENTINEL_TOKEN"
 

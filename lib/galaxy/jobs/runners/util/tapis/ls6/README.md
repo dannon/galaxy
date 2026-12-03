@@ -66,10 +66,10 @@ runners:
         tapis_base_url: https://cfde.tapis.io
         tapis_tenant: cfde
         token_source: oidc
-        exec_system_id: dbaker-ls6
-        generic_app_id: dbaker-galaxy-runner-test
+        exec_system_id: <your-ls6-system>
+        generic_app_id: <your-generic-app>
         generic_app_version: "0.1"
-        pulsar_venv: /work/02231/dbaker/ls6/galaxy-pulsar/venv-0.16.2
+        pulsar_venv: /work/<group>/<user>/ls6/galaxy-pulsar/venv-0.16.2
         # Each user's job directories go under $SCRATCH/<jobs_subdir>; set
         # jobs_directory instead to put every user's under one fixed path.
         jobs_subdir: galaxy/pulsar

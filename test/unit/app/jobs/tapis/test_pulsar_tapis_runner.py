@@ -60,8 +60,8 @@ GALAXY_JOB_ID = 7
 TAPIS_UUID = "0b1e5d6c-1111-2222-3333-444455556666-007"
 JOBS_DIRECTORY = "/scratch/07/alice/galaxy/pulsar"
 SCRATCH = "/scratch/07/alice"
-SYSTEM = "dbaker-ls6"
-VENV = "/work/02231/dbaker/ls6/galaxy-pulsar/venv-0.16.2"
+SYSTEM = "galaxy-ls6"
+VENV = "/work/01234/alice/ls6/galaxy-pulsar/venv-0.16.2"
 
 RUNNER_PARAMS = dict(
     tapis_base_url="https://cfde.tapis.io",
@@ -69,7 +69,7 @@ RUNNER_PARAMS = dict(
     token_source="static",
     token_map=json.dumps({EMAIL: {"access_token": "unused", "tapis_username": USERNAME}}),
     exec_system_id=SYSTEM,
-    generic_app_id="dbaker-galaxy-runner-test",
+    generic_app_id="galaxy-pulsar-runner",
     generic_app_version="0.1",
     pulsar_venv=VENV,
     jobs_directory=JOBS_DIRECTORY,
@@ -425,7 +425,7 @@ def test_client_gets_identity_and_jobs_directory(tmp_path):
     assert client.destination_params["jobs_directory"] == JOBS_DIRECTORY
     assert str(client.job_directory.path) == f"{JOBS_DIRECTORY}/{GALAXY_JOB_ID}"
     assert client.exec_system_id == SYSTEM
-    assert client.app_id == "dbaker-galaxy-runner-test"
+    assert client.app_id == "galaxy-pulsar-runner"
     assert client.app_version == "0.1"
     assert client.pulsar_venv == VENV
     assert client.tapis_job_params == {"maxMinutes": 10}
@@ -440,7 +440,7 @@ def test_destination_params_override_runner_defaults(tmp_path):
     client = _runner().get_client_from_wrapper(job_wrapper)
     assert client.exec_system_id == "other-system"
     assert client.app_version == "0.2"
-    assert client.app_id == "dbaker-galaxy-runner-test"
+    assert client.app_id == "galaxy-pulsar-runner"
 
 
 def test_jobs_directory_comes_from_the_scratch_resolver(tmp_path):
@@ -916,10 +916,10 @@ def _container(volumes=None, container_id="docker://busybox:1.36", tool_data_pat
         (_container(f"{JOBS_DIRECTORY}/8/outputs:ro"), [f"{JOBS_DIRECTORY}/8/outputs"]),
         (
             _container(
-                "/work/02231/shared/refs/hg38:ro,/work/02231/other:ro",
-                tapis_allowed_bind_prefixes="/work/02231/shared/refs/,/corral/data",
+                "/work/01234/shared/refs/hg38:ro,/work/01234/other:ro",
+                tapis_allowed_bind_prefixes="/work/01234/shared/refs/,/corral/data",
             ),
-            ["/work/02231/other"],
+            ["/work/01234/other"],
         ),
         (
             _container("/corral/data/x:ro", tapis_allowed_bind_prefixes=["/corral/data"]),
