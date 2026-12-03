@@ -416,6 +416,10 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
             # Galaxy shows this as the job's message, which it trims to 255 characters.
             "runner_state_message": reason,
             "job_id": str(self.job_id),
+            # Pulsar's output collection needs this listing (a job cancelled outside Galaxy
+            # reaches finish_job); empty means fetch nothing. The other listings stay unset
+            # because Galaxy reads metadata_directory_contents as "the far side reported its files".
+            "outputs_directory_contents": [],
         }
 
     def _submit_request(self, control_dir: str, wrapper_path: str) -> dict[str, Any]:

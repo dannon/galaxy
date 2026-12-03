@@ -5,6 +5,11 @@ import logging
 
 import pytest
 from pulsar.client.exceptions import PulsarClientTransportError
+from pulsar.client.staging.down import finish_job as pulsar_finish_job
+from pulsar.client.staging.models import (
+    ClientOutputs,
+    PulsarOutputs,
+)
 
 from galaxy.jobs.runners.util.tapis import pulsar_remote
 from galaxy.jobs.runners.util.tapis.client import (
@@ -268,6 +273,32 @@ def test_cancelled_without_status_file_is_not_ok():
     assert full_status["returncode"] != 0
     assert "Job cancelled by user alice" in full_status["runner_state_message"]
     assert "without a Pulsar status file" in full_status["runner_state_message"]
+
+
+def test_cancelled_without_status_file_finishes_through_pulsar(tmp_path):
+    # A cancelled job reaches Galaxy's finish_job, which hands this dict to Pulsar's
+    # output collection; it must collect nothing rather than crash on missing listings.
+    tapis = FakeTapisClient(status="CANCELLED", job={"lastMessage": "Job cancelled by user alice"})
+    client = _client(tapis)
+    full_status = client.full_status()
+    working_directory = tmp_path / "working"
+    client_outputs = ClientOutputs(
+        working_directory=str(working_directory),
+        output_files=[str(tmp_path / "outputs" / "dataset_7.dat"), str(tmp_path / "outputs" / "dataset_8.dat")],
+        work_dir_outputs=[("out.txt", str(tmp_path / "outputs" / "dataset_8.dat"))],
+        metadata_directory=str(tmp_path / "metadata"),
+        job_directory=str(tmp_path),
+    )
+
+    failures = pulsar_finish_job(
+        client=client,
+        cleanup_job="never",
+        job_completed_normally=True,
+        client_outputs=client_outputs,
+        pulsar_outputs=PulsarOutputs.from_status_response(full_status),
+    )
+
+    assert failures == []
 
 
 @pytest.mark.parametrize("tapis_status", ["FINISHED", "FAILED"])
