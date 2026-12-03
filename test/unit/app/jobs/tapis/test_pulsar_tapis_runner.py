@@ -237,16 +237,50 @@ def test_runner_params_are_validated(name, value):
         PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, name: value})
 
 
+LOCAL_PARAMS = {
+    key: value
+    for key, value in {
+        **RUNNER_PARAMS,
+        "tapis_client": "local",
+        "token_source": "fake",
+        "tapis_base_url": None,
+        "token_map": None,
+    }.items()
+    if value is not None
+}
+
+
 def test_fake_token_source_is_built():
-    runner = PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, "token_source": "fake", "token_map": None})
+    runner = PulsarTapisJobRunner(_app(), 1, **LOCAL_PARAMS)
     assert isinstance(runner._token_source, testing.FakeTokenSource)
     token = runner._token_source.get_user_token(model.User(email=EMAIL))
     assert token == UserTapisToken(access_token=testing.FAKE_ACCESS_TOKEN, tapis_username=testing.FAKE_TAPIS_USERNAME)
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # A fake token would go to a real tenant.
+        {"token_source": "fake", "token_map": None},
+        # A real user's token would go to a client that runs jobs on the Galaxy host.
+        {"tapis_client": "local"},
+    ],
+)
+def test_local_client_and_fake_token_source_only_come_together(overrides):
+    params = {key: value for key, value in {**RUNNER_PARAMS, **overrides}.items() if value is not None}
+    with pytest.raises(ValueError, match="tapis_client 'local'"):
+        PulsarTapisJobRunner(_app(), 1, **params)
+
+
+def test_unknown_token_source_is_refused():
+    runner = PulsarTapisJobRunner(_app(), 1, **RUNNER_PARAMS)
+    runner.tapis_params["token_source"] = "guess"
+    with pytest.raises(ValueError, match="guess"):
+        runner._build_token_source()
+
+
 def test_local_client_is_built_with_galaxy_lib_on_the_wrapper_path():
-    params = {**RUNNER_PARAMS, "tapis_client": "local", "tapis_base_url": None}
-    runner = PulsarTapisJobRunner(_app(), 1, **{key: value for key, value in params.items() if value is not None})
+    runner = PulsarTapisJobRunner(_app(), 1, **LOCAL_PARAMS)
     runner._init_client_manager()
     tapis = runner.client_manager.tapis_client
     assert isinstance(tapis, LocalTapisClient)

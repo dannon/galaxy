@@ -18,6 +18,7 @@ from dataclasses import (
 from typing import (
     Any,
     ParamSpec,
+    Protocol,
     TypeVar,
 )
 
@@ -28,7 +29,6 @@ from pulsar.client.util import ExternalId
 
 from galaxy.jobs.runners.util.tapis.client import (
     TapisApiError,
-    TapisClient,
     TapisTransientError,
 )
 from galaxy.jobs.runners.util.tapis.pulsar_remote import (
@@ -86,6 +86,30 @@ UNREADABLE_REASON = "unreadable status file"
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+
+
+class TapisTransport(Protocol):
+    """The Tapis calls this client makes; ``TapisClient`` and the local test client both provide them."""
+
+    def files_mkdir(self, system_id: str, path: str, *, token: str) -> None: ...
+
+    def files_upload(self, system_id: str, path: str, content: bytes, *, token: str) -> None: ...
+
+    def files_upload_from(self, system_id: str, path: str, local_path: str, *, token: str) -> None: ...
+
+    def files_download(self, system_id: str, path: str, *, token: str) -> bytes: ...
+
+    def files_download_to(self, system_id: str, path: str, local_path: str, *, token: str) -> None: ...
+
+    def files_delete(self, system_id: str, path: str, *, token: str) -> None: ...
+
+    def submit_job(self, request: dict[str, Any], *, token: str) -> dict[str, Any]: ...
+
+    def get_status(self, uuid: str, *, token: str) -> dict[str, Any]: ...
+
+    def get_job(self, uuid: str, *, token: str) -> dict[str, Any]: ...
+
+    def cancel_job(self, uuid: str, *, token: str) -> None: ...
 
 
 class PulsarOutputNotFound(Exception):
@@ -167,7 +191,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
     ) -> None:
         super().__init__(destination_params, job_id, client_manager)
         self._identity = identity
-        self._tapis: TapisClient = client_manager.tapis_client
+        self._tapis: TapisTransport = client_manager.tapis_client
         self._wrapper_pythonpath = client_manager.wrapper_pythonpath
         params = self.destination_params
         self.exec_system_id: str = params.get("exec_system_id") or ""
@@ -462,7 +486,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
 class TapisPulsarClientManager:
     manager_name = DEFAULT_MANAGER
 
-    def __init__(self, tapis_client: TapisClient, *, wrapper_pythonpath: str | None = None) -> None:
+    def __init__(self, tapis_client: TapisTransport, *, wrapper_pythonpath: str | None = None) -> None:
         self.tapis_client = tapis_client
         # Only for the local client: LS6's Pulsar venv has its own galaxy-util.
         self.wrapper_pythonpath = wrapper_pythonpath

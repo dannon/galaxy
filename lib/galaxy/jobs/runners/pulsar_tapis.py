@@ -10,7 +10,6 @@ import os
 import posixpath
 from typing import (
     Any,
-    cast,
     Protocol,
     TYPE_CHECKING,
 )
@@ -123,6 +122,10 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         params = self.tapis_params
         if params["tapis_client"] == "http" and not params["tapis_base_url"]:
             raise ValueError("The Tapis Pulsar runner requires 'tapis_base_url'")
+        # Either half alone is a mistake: a fake token sent to a real tenant, or a real
+        # user's token handed to a client that runs jobs on the Galaxy host.
+        if (params["tapis_client"] == "local") != (params["token_source"] == "fake"):
+            raise ValueError("tapis_client 'local' and token_source 'fake' must be used together")
         self._token_source = self._build_token_source()
         # Looks up each user's scratch root when no jobs_directory is configured.
         self.scratch_resolver: ScratchResolver | None = None
@@ -139,7 +142,9 @@ class PulsarTapisJobRunner(PulsarJobRunner):
             if not params["tapis_tenant"]:
                 raise ValueError("token_source 'oidc' requires 'tapis_tenant'")
             return None
-        return FakeTokenSource()
+        if kind == "fake":
+            return FakeTokenSource()
+        raise ValueError(f"Unknown token_source {kind!r}")
 
     def _init_client_manager(self) -> None:
         # PulsarJobRunner.shutdown() reads this; nothing runs Pulsar in Galaxy here.
@@ -147,9 +152,7 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         params = self.tapis_params
         if params["tapis_client"] == "local":
             local_client = LocalTapisClient(python_path=GALAXY_LIB)
-            self.client_manager = TapisPulsarClientManager(
-                cast(TapisClient, local_client), wrapper_pythonpath=local_client.python_path
-            )
+            self.client_manager = TapisPulsarClientManager(local_client, wrapper_pythonpath=local_client.python_path)
             return
         tapis_client = TapisClient(params["tapis_base_url"], params["tapis_tenant"] or "")
         self.client_manager = TapisPulsarClientManager(tapis_client)
