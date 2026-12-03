@@ -5,37 +5,50 @@ transport call lands on the Tapis Files and Jobs APIs, made as the end user.
 The far side is ``pulsar-submit`` run by a Tapis batch job (see ``pulsar_remote``).
 """
 
+import functools
 import json
 import logging
 import os
 import posixpath
+from collections.abc import Callable
 from dataclasses import (
     dataclass,
     field,
 )
-from typing import Any
+from typing import (
+    Any,
+    TypeVar,
+)
 
 import yaml
 from pulsar.client.client import BaseRemoteConfiguredJobClient
+from pulsar.client.exceptions import PulsarClientTransportError
 from pulsar.client.util import ExternalId
 
 from galaxy.jobs.runners.util.tapis.client import (
     TapisApiError,
     TapisClient,
+    TapisTransientError,
 )
 from galaxy.jobs.runners.util.tapis.pulsar_remote import (
     APP_CONFIG_FILE,
     CONTROL_DIR,
+    FULL_STATUS_FILE,
     LAUNCH_FILE,
     render_app_config,
     render_wrapper,
     STATUS_SCRIPT_FILE,
+    WRAPPER_ERROR_FILE,
     WRAPPER_FILE,
 )
 from galaxy.jobs.runners.util.tapis.request_params import (
     int_or_none,
     normalize_scheduler_options,
     WRAPPER_APP_ARG_NAME,
+)
+from galaxy.jobs.runners.util.tapis.states import (
+    is_terminal,
+    TapisJobStatus,
 )
 
 log = logging.getLogger(__name__)
@@ -47,6 +60,47 @@ DEFAULT_MANAGER = "_default_"
 # The app config's own values win over these so each job keeps its own persistence.
 _PROTECTED_APP_CONFIG_KEYS = ("staging_directory", "persistence_directory")
 _RESOURCE_KEYS = ("maxMinutes", "nodeCount", "coresPerNode")
+
+_PULSAR_STATUS = {
+    TapisJobStatus.PENDING: "queued",
+    TapisJobStatus.PROCESSING_INPUTS: "queued",
+    TapisJobStatus.STAGING_INPUTS: "queued",
+    TapisJobStatus.STAGING_JOB: "queued",
+    TapisJobStatus.SUBMITTING_JOB: "queued",
+    TapisJobStatus.QUEUED: "queued",
+    # Tapis can resume from these, and coerce() maps unknown statuses here too.
+    TapisJobStatus.BLOCKED: "queued",
+    TapisJobStatus.PAUSED: "queued",
+    TapisJobStatus.RUNNING: "running",
+    TapisJobStatus.ARCHIVING: "running",
+    TapisJobStatus.FINISHED: "complete",
+    TapisJobStatus.FAILED: "failed",
+    TapisJobStatus.CANCELLED: "cancelled",
+}
+# Tapis only knows whether the wrapper exited zero; Pulsar's verdict is in the status file.
+_RECONCILED = frozenset({TapisJobStatus.FINISHED, TapisJobStatus.FAILED})
+
+OTHER_ATTEMPT_REASON = "status file is from another attempt"
+UNREADABLE_REASON = "unreadable status file"
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def tapis_to_pulsar_status(status: TapisJobStatus) -> str:
+    return _PULSAR_STATUS[status]
+
+
+def _transport_errors(method: _F) -> _F:
+    """Turn a Tapis failure that may clear on its own into the error Galaxy keeps watching through."""
+
+    @functools.wraps(method)
+    def wrapper(*args: Any, **kwds: Any) -> Any:
+        try:
+            return method(*args, **kwds)
+        except TapisTransientError as exc:
+            raise PulsarClientTransportError(transport_code=exc.status, transport_message=exc.message) from exc
+
+    return wrapper  # type: ignore[return-value]
 
 
 @dataclass(frozen=True)
@@ -113,6 +167,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         self.pulsar_venv: str | None = params.get("pulsar_venv")
         self.tapis_job_params: dict[str, Any] = dict(params.get("tapis_job_params") or {})
         self._made_directories: set[str] = set()
+        self._full_status: dict[str, Any] | None = None
 
     def default_staging_directory(self, destination_params: dict[str, Any]) -> None:
         # The identity's jobs_directory (set by the manager) is the only staging location.
@@ -131,6 +186,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
             self._tapis.files_mkdir(self.exec_system_id, path, token=self._identity.token)
             self._made_directories.add(path)
 
+    @_transport_errors
     def put_file(
         self,
         path: str,
@@ -153,6 +209,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
             self._tapis.files_upload_from(self.exec_system_id, remote, path, token=token)
         return {"path": remote}
 
+    @_transport_errors
     def launch(
         self,
         command_line: str,
@@ -219,6 +276,92 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         uuid = str(uuid)
         log.info("Submitted Tapis job %s for Pulsar job %s", uuid, self.job_id)
         return ExternalId(uuid)
+
+    @_transport_errors
+    def get_status(self) -> str:
+        tapis_status = self._tapis_status()
+        if tapis_status not in _RECONCILED:
+            return tapis_to_pulsar_status(tapis_status)
+        return self._reconcile(tapis_status)[0]
+
+    @_transport_errors
+    def full_status(self) -> dict[str, Any]:
+        # Galaxy builds a new client per poll and for finish_job, so this cache only spares
+        # the full_status() call that follows a "failed" get_status() on the same client.
+        if self._full_status is not None:
+            return self._full_status
+        return self._reconcile(self._tapis_status())[1]
+
+    @property
+    def _tapis_job_uuid(self) -> str:
+        if not self.external_id:
+            raise ValueError(f"Galaxy job {self.job_id} has no Tapis job id")
+        return str(self.external_id)
+
+    def _tapis_status(self) -> TapisJobStatus:
+        response = self._tapis.get_status(self._tapis_job_uuid, token=self._identity.token)
+        raw = response.get("status") if isinstance(response, dict) else None
+        status = TapisJobStatus.coerce(str(raw))
+        if status.value != raw:
+            log.warning("Unknown Tapis status %r for Tapis job %s, treating it as BLOCKED", raw, self._tapis_job_uuid)
+        return status
+
+    def _reconcile(self, tapis_status: TapisJobStatus) -> tuple[str, dict[str, Any]]:
+        """Combine the Tapis job state with the far side's status file into Pulsar's status and full status."""
+        status = "failed"
+        body = self._download_control_file(FULL_STATUS_FILE)
+        if body is None:
+            full_status = self._synthesized_failure(self._missing_status_reason(tapis_status))
+        else:
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+            except ValueError:
+                parsed = None
+            if not isinstance(parsed, dict):
+                full_status = self._synthesized_failure(UNREADABLE_REASON)
+            elif parsed.get("tapis_job_uuid") != self._tapis_job_uuid:
+                # A resubmission reuses the job directory; an older attempt's verdict must not count.
+                full_status = self._synthesized_failure(OTHER_ATTEMPT_REASON)
+            else:
+                full_status = parsed
+                if tapis_status == TapisJobStatus.FINISHED and parsed.get("status") == "complete":
+                    status = "complete"
+        if is_terminal(tapis_status):
+            self._full_status = full_status
+        return status, full_status
+
+    def _download_control_file(self, name: str) -> bytes | None:
+        """Read a file from the job's control directory, ``None`` if it isn't there."""
+        path = posixpath.join(self._control_dir, name)
+        try:
+            return self._tapis.files_download(self.exec_system_id, path, token=self._identity.token)
+        except TapisTransientError:
+            raise
+        except TapisApiError as exc:
+            if exc.status == 404:
+                return None
+            raise
+
+    def _missing_status_reason(self, tapis_status: TapisJobStatus) -> str:
+        reason = f"Tapis job {tapis_status.value} without a Pulsar status file"
+        wrapper_error = self._download_control_file(WRAPPER_ERROR_FILE)
+        if wrapper_error and wrapper_error.strip():
+            return f"{reason}; wrapper output:\n{wrapper_error.decode('utf-8', errors='replace')}"
+        job = self._tapis.get_job(self._tapis_job_uuid, token=self._identity.token)
+        last_message = job.get("lastMessage") if isinstance(job, dict) else None
+        if last_message:
+            return f"{reason}; Tapis reported: {last_message}"
+        return reason
+
+    def _synthesized_failure(self, reason: str) -> dict[str, Any]:
+        return {
+            "complete": "true",
+            "status": "failed",
+            "returncode": None,
+            "stdout": "",
+            "stderr": reason,
+            "job_id": str(self.job_id),
+        }
 
     def _submit_request(self, control_dir: str, wrapper_path: str) -> dict[str, Any]:
         archive_fields, archive_filter = archive_settings(self.exec_system_id, control_dir)

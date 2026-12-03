@@ -6,6 +6,7 @@ import logging
 import pytest
 import yaml
 from pulsar.client.action_mapper import FileActionMapper
+from pulsar.client.exceptions import PulsarClientTransportError
 from pulsar.client.util import ExternalId
 
 from galaxy.jobs.runners.util.tapis import pulsar_remote
@@ -294,14 +295,14 @@ def test_launch_merges_pulsar_app_config():
     }
 
 
-def test_launch_transient_submit_error_propagates():
+def test_launch_transient_submit_error_is_transport_error():
     error = TapisTransientError(503, "service unavailable")
     tapis, client = _client(tapis=RecordingTapisClient(submit_error=error))
 
-    with pytest.raises(TapisTransientError) as excinfo:
+    with pytest.raises(PulsarClientTransportError) as excinfo:
         _launch(client)
 
-    assert excinfo.value is error
+    assert excinfo.value.__cause__ is error
 
 
 @pytest.mark.parametrize("response", [{"status": "PENDING"}, {"uuid": ""}, "not-a-record"])
