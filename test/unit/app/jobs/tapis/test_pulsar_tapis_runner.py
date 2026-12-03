@@ -904,7 +904,7 @@ def test_orphan_adopted_not_resubmitted(tmp_path, status):
     assert job_wrapper.fail_calls == []
     # Nothing staged or submitted: the job is just watched again.
     assert prepared == []
-    assert not [call for call in tapis.calls if call[0] in ("upload", "mkdir", "submit")]
+    assert [call[0] for call in tapis.calls] == ["get_system", "download", "search", "get_job"]
     ((destination, external_id),) = persisted
     assert external_id == ORPHAN_UUID
     # Recorded as a fresh submit would have recorded it.
