@@ -9,6 +9,7 @@ import logging
 import os
 import posixpath
 import tempfile
+import time
 from typing import (
     Any,
     Protocol,
@@ -100,7 +101,11 @@ TAPIS_PARAM_SPECS: dict[str, dict[str, Any]] = dict(
     jobs_subdir=dict(map=str, default="galaxy/pulsar"),
     scratch_cache_path=dict(map=specs.to_str_or_none, default=None),
     tapis_client=dict(map=str, valid=specs.is_in("http", "local"), default="http"),
+    # Seconds between one job's Tapis status checks; Galaxy's monitor loop runs about once a second.
+    tapis_status_poll_interval=dict(map=float, default=30.0),
 )
+# A shared tenant shouldn't see a status call per job more often than this.
+MIN_STATUS_POLL_INTERVAL = 5.0
 
 # Runner param -> the destination param the client reads; a destination may set its own.
 _CLIENT_DEFAULTS = {
@@ -213,6 +218,13 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         # user's token handed to a client that runs jobs on the Galaxy host.
         if (params["tapis_client"] == "local") != (params["token_source"] == "fake"):
             raise ValueError("tapis_client 'local' and token_source 'fake' must be used together")
+        poll_interval = params["tapis_status_poll_interval"]
+        floor = MIN_STATUS_POLL_INTERVAL if params["tapis_client"] == "http" else 0.0
+        if poll_interval < floor:
+            raise ValueError(f"tapis_status_poll_interval must be at least {floor:g} seconds")
+        self._clock = time.monotonic
+        # Galaxy job id -> when that job may next ask Tapis for its status; monitor thread only.
+        self._next_status_poll: dict[int, float] = {}
         self._token_source = self._build_token_source()
         # Looks up each user's scratch root when no jobs_directory is configured.
         self.scratch_resolver: ScratchResolver | None = None
@@ -489,6 +501,18 @@ class PulsarTapisJobRunner(PulsarJobRunner):
             # Polling finishes the job on this silently, so say why here.
             log.exception("(%s) Tapis Pulsar destination is misconfigured", job_wrapper.job_id)
             raise
+
+    def check_watched_item_state(self, job_state: AsynchronousJobState) -> AsynchronousJobState | None:
+        # Every check is a Tapis Jobs API call as the user, so space them out per job.
+        job_id = job_state.job_wrapper.job_id
+        now = self._clock()
+        if now < self._next_status_poll.get(job_id, now):
+            return job_state
+        self._next_status_poll[job_id] = now + self.tapis_params["tapis_status_poll_interval"]
+        result = super().check_watched_item_state(job_state)
+        if result is None:
+            self._next_status_poll.pop(job_id, None)
+        return result
 
     def _update_job_state_for_status(
         self,
