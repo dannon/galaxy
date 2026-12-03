@@ -75,7 +75,8 @@ runners:
         jobs_subdir: galaxy/pulsar
 ```
 
-A destination that runs tools in Apptainer containers from CVMFS:
+A destination that runs tools in Apptainer containers of their biocontainers
+images:
 
 ```yaml
 execution:
@@ -96,6 +97,16 @@ whose container binds a path outside the job's own Pulsar directory, `/cvmfs`
 or `/tmp`. List other shared paths in the destination's
 `tapis_allowed_bind_prefixes`. Don't bind `$job_directory` itself: that would
 give the tool the `_tapis/` directory and its launch file.
+
+With `auto_install: false`, `mulled_singularity` names each tool's image as
+`docker://quay.io/biocontainers/...`, and Apptainer pulls it on the compute
+node into `APPTAINER_CACHEDIR`. If Galaxy's own singularity image cache already
+has the image, the resolver returns that file's Galaxy-host path instead, and
+the runner refuses it unless the path is under `/cvmfs` or an allowed prefix.
+
+The runner trusts bind sources that start with `$`, such as
+`$_GALAXY_JOB_TMP_DIR`: the job's shell fills them in on LS6, so Galaxy can't
+check them.
 
 ## Known limitations
 
