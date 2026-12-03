@@ -226,12 +226,45 @@ def test_failed_with_matching_status_file():
     client = _client(tapis)
 
     assert client.get_status() == "failed"
-    assert client.full_status() == body
+    full_status = client.full_status()
+    # The far side's own report stands; the reason is added to it.
+    assert {key: value for key, value in full_status.items() if key not in ("stderr", "runner_state_message")} == {
+        key: value for key, value in body.items() if key != "stderr"
+    }
+    assert full_status["stderr"].startswith("tool exploded\n")
+    assert "Tapis job FAILED" in full_status["runner_state_message"]
+    assert "'failed'" in full_status["runner_state_message"]
+    assert full_status["runner_state_message"] in full_status["stderr"]
 
 
 def test_finished_with_matching_but_incomplete_status_file_fails():
     body = _status_file(status="failed")
     tapis = FakeTapisClient(status="FINISHED", files=_files(body))
+    client = _client(tapis)
+
+    assert client.get_status() == "failed"
+    full_status = client.full_status()
+    assert "Tapis job FINISHED" in full_status["runner_state_message"]
+    assert LAST_MESSAGE in full_status["runner_state_message"]
+
+
+def test_status_file_stuck_before_complete_reports_the_wrapper_output():
+    # A truncated launch file leaves Pulsar short of running the tool; the wrapper keeps the log.
+    body = _status_file(status="preprocessing", returncode=None, stderr="")
+    wrapper_error = b"--- submit.log (last 50 lines) ---\njson.decoder.JSONDecodeError: Unterminated string\n"
+    tapis = FakeTapisClient(status="FAILED", files=_files(body, wrapper_error=wrapper_error))
+    client = _client(tapis)
+
+    assert client.get_status() == "failed"
+    full_status = client.full_status()
+    assert "'preprocessing'" in full_status["runner_state_message"]
+    assert "JSONDecodeError" not in full_status["runner_state_message"]
+    assert "JSONDecodeError: Unterminated string" in full_status["stderr"]
+
+
+def test_status_file_reason_from_the_far_side_is_kept():
+    body = _status_file(status="failed", runner_state_message="Pulsar could not stage inputs", stderr="boom")
+    tapis = FakeTapisClient(status="FAILED", files=_files(body))
     client = _client(tapis)
 
     assert client.get_status() == "failed"

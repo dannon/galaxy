@@ -1401,3 +1401,21 @@ def test_finish_hands_its_checked_client_to_pulsar(tmp_path, monkeypatch):
     # And only for that one finish.
     runner.get_client_from_state(_job_state(FakeJobWrapper(tmp_path)))
     assert len(tokens.users) == 2
+
+
+def test_far_side_stopping_short_fails_the_job_with_its_reason(tmp_path):
+    tapis = FakeTapisClient(status="FAILED", cancel_error=TapisApiError(400, "job is already in a terminal state"))
+    tapis.files[f"{CONTROL_DIRECTORY}/full_status.json"] = json.dumps(
+        {"status": "preprocessing", "tapis_job_uuid": TAPIS_UUID, "returncode": None}
+    ).encode()
+    tapis.files[f"{CONTROL_DIRECTORY}/wrapper_error.txt"] = (
+        b"--- submit.log ---\nJSONDecodeError: Unterminated string\n"
+    )
+    runner = _runner(tapis=tapis)
+    job_wrapper = FakeJobWrapper(tmp_path)
+
+    assert runner.check_watched_item_state(_job_state(job_wrapper)) is None
+
+    ((args, kwds),) = job_wrapper.fail_calls
+    assert "'preprocessing'" in args[0]
+    assert "JSONDecodeError: Unterminated string" in kwds["tool_stderr"]
