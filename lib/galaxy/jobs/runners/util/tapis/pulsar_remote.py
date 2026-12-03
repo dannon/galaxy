@@ -20,23 +20,40 @@ set -u
 umask 077
 cd {control_dir} || exit 1
 rm -f {full_status} {wrapper_error}
+
+# Decides the exit code on every path, so an early exit still leaves a reason behind.
+finish() {{
+    rc=$?
+    # System python3 on purpose: the check must not depend on the venv that may have just failed.
+    if python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1]))["status"] == "complete" else 1)' {full_status} 2>/dev/null; then
+        exit 0
+    fi
+    {{
+        if [ ! -f submit.log ]; then
+            echo "wrapper exited early (exit code $rc) before pulsar-submit ran"
+        fi
+        if [ -f submit.log ]; then
+            echo "--- submit.log (last 50 lines) ---"
+            tail -n 50 submit.log
+        fi
+        if [ -f status.log ]; then
+            echo "--- status.log (last 20 lines) ---"
+            tail -n 20 status.log
+        fi
+    }} > {wrapper_error} 2>&1
+    exit 1
+}}
+trap finish EXIT
+
+# TACC's apptainer module sources bash completion that reads unset variables.
+set +u
 module unload xalt 2>/dev/null || true
 module load tacc-apptainer
+set -u
 export APPTAINER_TMPDIR=/tmp APPTAINER_CACHEDIR=$SCRATCH/apptainer-cache
 {pythonpath_line}# pulsar-submit exits 0 even when it fails, so its exit code carries no information.
 {venv}/bin/pulsar-submit --app_conf_path {app_config} --file {launch} --wait > submit.log 2>&1
 {venv}/bin/python {status_script} {app_config} {job_id} "${{_tapisJobUUID:-unknown}}" {full_status} > status.log 2>&1
-# System python3 on purpose: the check must not depend on the venv that may have just failed.
-if python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1]))["status"] == "complete" else 1)' {full_status} 2>/dev/null; then
-    exit 0
-fi
-{{
-    echo "--- submit.log (last 50 lines) ---"
-    tail -n 50 submit.log
-    echo "--- status.log (last 20 lines) ---"
-    tail -n 20 status.log
-}} > {wrapper_error} 2>&1
-exit 1
 """
 
 
