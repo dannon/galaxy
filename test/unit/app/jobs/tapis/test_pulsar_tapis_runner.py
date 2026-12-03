@@ -44,11 +44,13 @@ from galaxy.jobs.runners.util.tapis.tokens import (
     UserTapisToken,
 )
 from galaxy.tool_util.deps.container_classes import SingularityContainer
+from galaxy.tool_util.deps.containers import ContainerFinder
 from galaxy.tool_util.deps.dependencies import (
     AppInfo,
     JobInfo,
     ToolInfo,
 )
+from galaxy.tool_util.deps.requirements import ContainerDescription
 
 TOKEN = "SENTINEL_TOKEN_9b7c"
 USERNAME = "alice"
@@ -973,6 +975,72 @@ def test_bind_guard_fails_the_job_readably(tmp_path, monkeypatch):
 
     monkeypatch.setattr(BaseJobRunner, "_find_container", lambda self, job_wrapper, **kwds: None)
     assert runner._find_container(job_wrapper, compute_job_directory=JOB_DIRECTORY) is None
+
+
+def _container_job_wrapper(destination_params):
+    tool = SimpleNamespace(
+        containers=[ContainerDescription("quay.io/biocontainers/busybox:1.36", type="docker")],
+        requirements=[],
+        requires_galaxy_python_environment=False,
+        docker_env_pass_through=[],
+        environment_variables=[],
+        id="cat1",
+        version="1.0",
+        profile=24.0,
+        tool_dir="/srv/galaxy/tools/filters",
+    )
+    containers: list[Any] = []
+    job_wrapper = SimpleNamespace(
+        tool=tool,
+        home_target=None,
+        guest_ports=None,
+        working_directory="/srv/galaxy/jobs/7",
+        tool_working_directory="/srv/galaxy/jobs/7/working",
+        tmp_directory=lambda: None,
+        home_directory=lambda: None,
+        job_destination=JobDestination(id="tapis_ls6", runner="pulsar_tapis", params=destination_params),
+        set_container=containers.append,
+        requires_containerization=False,
+    )
+    return job_wrapper, containers
+
+
+@pytest.mark.parametrize(
+    "volumes,expected",
+    [
+        (None, "container binds reference paths that don't exist on the execution system: /srv/galaxy/tool-data"),
+        (README_VOLUMES, None),
+    ],
+    ids=["galaxy-defaults", "readme-volumes"],
+)
+def test_bind_guard_through_galaxys_container_lookup(volumes, expected):
+    # Galaxy's own resolver and default volumes, as a destination from the README sets them up.
+    destination_params: dict[str, Any] = {
+        "singularity_enabled": True,
+        "container_resolvers": [{"type": "explicit_singularity"}],
+    }
+    if volumes is not None:
+        destination_params["singularity_volumes"] = volumes
+    runner = _runner()
+    runner.app.container_finder = ContainerFinder(AppInfo(tool_data_path="/srv/galaxy/tool-data"))
+    runner.app.object_store = None
+    job_wrapper, containers = _container_job_wrapper(destination_params)
+
+    directories = dict(
+        compute_working_directory=f"{JOB_DIRECTORY}/working",
+        compute_tool_directory=f"{JOB_DIRECTORY}/tool_files",
+        compute_job_directory=JOB_DIRECTORY,
+    )
+    if expected is None:
+        container = runner._find_container(job_wrapper, **directories)
+        assert container.container_id == "docker://quay.io/biocontainers/busybox:1.36"
+        assert "/srv/galaxy" not in container.containerize_command("true")
+    else:
+        with pytest.raises(ContainerRequiredException) as exc_info:
+            runner._find_container(job_wrapper, **directories)
+        assert str(exc_info.value) == expected
+        # Galaxy found the container; the guard is what refused it.
+        assert len(containers) == 1
 
 
 def test_bind_guard_leaves_remote_container_handling_to_launch(tmp_path, monkeypatch):
