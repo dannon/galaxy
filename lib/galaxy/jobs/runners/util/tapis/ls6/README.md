@@ -129,6 +129,13 @@ check them.
 
 ## Known limitations
 
+Each job's Pulsar directory is `<jobs directory>/<Galaxy job id>`, and the
+runner empties it before staging a job into it, since a Galaxy whose database
+was reset reuses job ids. Two Galaxy instances must therefore never share a
+TACC account with the same `jobs_subdir` (or `jobs_directory`): their job ids
+collide, and one would delete the other's running jobs' files. Give each
+instance its own `jobs_subdir`.
+
 Interactive tools aren't supported on this runner. Galaxy stops them with
 `stop_without_failing`, and a job stopped that way collects no outputs.
 

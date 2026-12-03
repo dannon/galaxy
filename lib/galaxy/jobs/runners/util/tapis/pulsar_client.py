@@ -250,7 +250,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
     def _ensure_directory(self, path: str) -> None:
         if path not in self._made_directories:
             if path == self._job_dir:
-                self._clean_resubmitted_attempt()
+                self._clean_previous_attempt()
             self._tapis.files_mkdir(self.exec_system_id, path, token=self._identity.token)
             self._made_directories.add(path)
 
@@ -264,9 +264,16 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         # shares this directory and may still be ending.
         return [job_tag(self.job_id), attempt_tag(self._resubmission_count)]
 
-    def _clean_resubmitted_attempt(self) -> None:
-        """Galaxy's own clean() before a resubmission swallows errors; stale state must not survive one."""
-        if self._resubmission_count > 0 and not self._clean_succeeded:
+    def _clean_previous_attempt(self) -> None:
+        """Empty the job directory before the first file is staged into it.
+
+        Galaxy's own clean() before a resubmission swallows errors, and a first attempt
+        gets none, yet the directory is keyed by Galaxy job id alone: a reset Galaxy
+        database reuses ids. Pulsar ignores a launch into a directory that already holds
+        a final status, so stale state must not survive. Orphan adoption reads the
+        launch file earlier, on a client of its own.
+        """
+        if not self._clean_succeeded:
             self.clean()
 
     @_transport_errors
