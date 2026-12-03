@@ -391,7 +391,9 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         """
         job = job_wrapper.get_job()
         try:
-            client = self.get_client(self._wrapper_params(job_wrapper), job_wrapper.job_id, identity=identity)
+            client = self.get_identified_client(
+                self._wrapper_params(job_wrapper), job_wrapper.job_id, identity=identity
+            )
         except ValueError:
             # A misconfigured destination; PulsarJobRunner fails the job for it.
             return False
@@ -471,12 +473,20 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         job_id: int | str,
         env: list[Any] | None = None,
         external_id: str | None = None,
+    ) -> TapisPulsarJobClient:
+        # PulsarJobRunner's own callers of this are all overridden here.
+        raise ValueError("A Tapis Pulsar client needs the job owner's Tapis identity; use get_identified_client")
+
+    def get_identified_client(
+        self,
+        job_destination_params: dict[str, Any],
+        job_id: int | str,
         *,
-        identity: TapisIdentity | None = None,
+        identity: TapisIdentity,
+        env: list[Any] | None = None,
+        external_id: str | None = None,
     ) -> TapisPulsarJobClient:
         # No job files or token endpoints: they carry Galaxy job keys, and everything moves through Tapis.
-        if identity is None:
-            raise ValueError("A Tapis Pulsar client needs the job owner's Tapis identity")
         get_client_kwds: dict[str, Any] = dict(identity=identity, env=env or [])
         if external_id:
             get_client_kwds["external_id"] = str(external_id)
@@ -497,10 +507,10 @@ class PulsarTapisJobRunner(PulsarJobRunner):
     def get_client_from_wrapper(self, job_wrapper: "MinimalJobWrapper") -> TapisPulsarJobClient:
         # PulsarJobRunner's body, repeated because it calls get_client with no way to pass the identity.
         env = job_wrapper.job_destination.env.copy()
-        return self.get_client(
+        return self.get_identified_client(
             self._wrapper_params(job_wrapper),
             job_wrapper.job_id,
-            env,
+            env=env,
             identity=self._tapis_identity(job_wrapper.get_job()),
         )
 
@@ -520,7 +530,7 @@ class PulsarTapisJobRunner(PulsarJobRunner):
             raise PulsarClientTransportError(transport_message=str(exc)) from None
         self._token_errors.pop(job_wrapper.job_id, None)
         try:
-            return self.get_client(
+            return self.get_identified_client(
                 job_state.job_destination.params,
                 job_wrapper.job_id,
                 external_id=job.get_job_runner_external_id(),
@@ -627,7 +637,7 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         job = job_wrapper.get_job()
         external_id = job.job_runner_external_id
         try:
-            client = self.get_client(
+            client = self.get_identified_client(
                 job.destination_params or {}, job.id, external_id=external_id, identity=self._tapis_identity(job)
             )
             client.kill()
