@@ -237,6 +237,8 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         # Galaxy job id -> the client finish_job already read the final status with, for the
         # length of that finish_job call.
         self._finishing_clients: dict[int, TapisPulsarJobClient] = {}
+        # Galaxy job id -> the identity queue_job resolved, for the length of that call.
+        self._queueing_identities: dict[int, TapisIdentity] = {}
         # Galaxy job id -> when polling first failed to get its owner a token, and the message
         # for the user. Monotonic, so a Galaxy restart starts the grace over.
         self._token_errors: dict[int, tuple[float, str]] = {}
@@ -375,7 +377,13 @@ class PulsarTapisJobRunner(PulsarJobRunner):
             self._per_user_systems.add(exec_system_id)
         if not job.job_runner_external_id and self._adopt_unrecorded_job(job_wrapper, identity):
             return
-        super().queue_job(job_wrapper)
+        # PulsarJobRunner builds its client through get_client_from_wrapper, which would
+        # resolve (and with OIDC, refresh) the token a second time.
+        self._queueing_identities[job_wrapper.job_id] = identity
+        try:
+            super().queue_job(job_wrapper)
+        finally:
+            self._queueing_identities.pop(job_wrapper.job_id, None)
 
     def _queue_fail_job(self, job_wrapper: "MinimalJobWrapper", message: str) -> None:
         # As PulsarJobRunner fails a job it couldn't prepare: fail_job keeps the job's own
@@ -508,11 +516,9 @@ class PulsarTapisJobRunner(PulsarJobRunner):
     def get_client_from_wrapper(self, job_wrapper: "MinimalJobWrapper") -> TapisPulsarJobClient:
         # PulsarJobRunner's body, repeated because it calls get_client with no way to pass the identity.
         env = job_wrapper.job_destination.env.copy()
+        identity = self._queueing_identities.get(job_wrapper.job_id) or self._tapis_identity(job_wrapper.get_job())
         return self.get_identified_client(
-            self._wrapper_params(job_wrapper),
-            job_wrapper.job_id,
-            env=env,
-            identity=self._tapis_identity(job_wrapper.get_job()),
+            self._wrapper_params(job_wrapper), job_wrapper.job_id, env=env, identity=identity
         )
 
     def get_client_from_state(self, job_state: AsynchronousJobState) -> TapisPulsarJobClient:
