@@ -19,6 +19,7 @@ from pulsar.client.exceptions import PulsarClientTransportError
 from galaxy import model
 from galaxy.jobs.runners import (
     AsynchronousJobState,
+    ContainerRequiredException,
     RunnerParams,
 )
 from galaxy.jobs.runners.pulsar import (
@@ -51,10 +52,17 @@ from galaxy.jobs.runners.util.tapis.tokens import (
     UserTapisToken,
 )
 from galaxy.jobs.runners.util.tapis.testing import FakeTokenSource
+from galaxy.tool_util.deps.container_classes import (
+    Container,
+    HasDockerLikeVolumes,
+    preprocess_volumes,
+)
+from galaxy.tool_util.deps.container_volumes import DockerVolume
 from galaxy.util import specs
 
 if TYPE_CHECKING:
     from galaxy.app import GalaxyManagerApplication
+    from galaxy.job_execution.compute_environment import ComputeEnvironment
     from galaxy.jobs import MinimalJobWrapper
 
 log = logging.getLogger(__name__)
@@ -93,12 +101,61 @@ _CLIENT_DEFAULTS = {
 }
 
 
+# Besides the job's own Pulsar directory, what a container may bind on any execution system.
+DEFAULT_BIND_PREFIXES = ("/cvmfs", "/tmp")
+
 # Pulsar statuses a stopped job can be polled in that mean the Tapis job is over.
 _ENDED_STATUSES = ("failed", "lost")
 
 
 class ScratchResolver(Protocol):
     def resolve(self, tapis_username: str, token: UserTapisToken) -> str: ...
+
+
+def _allowed_bind_prefixes(container: Container, job_directory: str | None) -> list[str]:
+    configured = container.destination_info.get("tapis_allowed_bind_prefixes") or []
+    if isinstance(configured, str):
+        configured = configured.split(",")
+    prefixes = [*DEFAULT_BIND_PREFIXES, *(prefix.strip() for prefix in configured)]
+    if job_directory:
+        prefixes.append(job_directory)
+    return [posixpath.normpath(prefix) for prefix in prefixes if prefix]
+
+
+def _is_under(path: str, prefix: str) -> bool:
+    return path == prefix or path.startswith(prefix.rstrip("/") + "/")
+
+
+def unreachable_container_paths(
+    container: Container, job_directory: str | None, compute_environment: "ComputeEnvironment | None" = None
+) -> list[str]:
+    """Host paths the container would bind (or load its image from) that the execution system can't have.
+
+    Galaxy builds the container command for the far side, but its default volumes
+    include Galaxy-host directories such as ``tool_data_path``.
+    """
+    paths = []
+    if isinstance(container, HasDockerLikeVolumes):
+        # The same expansion containerize_command does, so these are the binds the job gets.
+        volumes = container._expand_volume_str(container.prop("volumes", "$defaults"))
+        for volume in preprocess_volumes(volumes, container.container_type):
+            host_path = DockerVolume.from_str(volume).host_path
+            # Variables Galaxy doesn't know are left for the job's shell to fill in.
+            if host_path and not host_path.startswith("$"):
+                paths.append(host_path)
+    if container.image_identifier_is_path:
+        # PulsarJobRunner applies a destination's container path rewrite after this check runs.
+        image = container.container_id
+        if compute_environment is not None:
+            image = compute_environment.container_path_rewrite(image) or image
+        paths.append(image)
+    prefixes = _allowed_bind_prefixes(container, job_directory)
+    unreachable = []
+    for path in paths:
+        normalized = posixpath.normpath(path)
+        if not any(_is_under(normalized, prefix) for prefix in prefixes):
+            unreachable.append(normalized)
+    return unreachable
 
 
 class PulsarTapisJobRunner(PulsarJobRunner):
@@ -221,6 +278,33 @@ class PulsarTapisJobRunner(PulsarJobRunner):
                 return
             self._per_user_systems.add(exec_system_id)
         super().queue_job(job_wrapper)
+
+    def _find_container(
+        self,
+        job_wrapper: "MinimalJobWrapper",
+        compute_working_directory: str | None = None,
+        compute_tool_directory: str | None = None,
+        compute_job_directory: str | None = None,
+        compute_tmp_directory: str | None = None,
+        compute_environment: "ComputeEnvironment | None" = None,
+    ) -> Container | None:
+        container: Container | None = super()._find_container(
+            job_wrapper,
+            compute_working_directory=compute_working_directory,
+            compute_tool_directory=compute_tool_directory,
+            compute_job_directory=compute_job_directory,
+            compute_tmp_directory=compute_tmp_directory,
+            compute_environment=compute_environment,
+        )
+        if container is not None:
+            unreachable = unreachable_container_paths(container, compute_job_directory, compute_environment)
+            if unreachable:
+                # PulsarJobRunner fails the job with this text, so the user sees it.
+                raise ContainerRequiredException(
+                    "container binds reference paths that don't exist on the execution system: "
+                    + ", ".join(unreachable)
+                )
+        return container
 
     def _client_params(self, job_destination_params: dict[str, Any]) -> dict[str, Any]:
         params = dict(job_destination_params.items())

@@ -17,6 +17,8 @@ from pulsar.client.exceptions import PulsarClientTransportError
 from galaxy import model
 from galaxy.jobs.job_destination import JobDestination
 from galaxy.jobs.runners import (
+    BaseJobRunner,
+    ContainerRequiredException,
     pulsar as pulsar_runner,
     pulsar_tapis as pulsar_tapis_runner,
 )
@@ -37,6 +39,12 @@ from galaxy.jobs.runners.util.tapis.tokens import (
     StaticMapTokenSource,
     TapisTokenError,
     UserTapisToken,
+)
+from galaxy.tool_util.deps.container_classes import SingularityContainer
+from galaxy.tool_util.deps.dependencies import (
+    AppInfo,
+    JobInfo,
+    ToolInfo,
 )
 
 TOKEN = "SENTINEL_TOKEN_9b7c"
@@ -741,3 +749,99 @@ def test_per_user_system_check_passes_once_per_system(tmp_path):
     assert prepared == [first, second]
     assert first.fail_calls == second.fail_calls == []
     assert tapis.calls == [("get_system", SYSTEM)]
+
+
+JOB_DIRECTORY = f"{JOBS_DIRECTORY}/{GALAXY_JOB_ID}"
+# The README's example destination.
+README_VOLUMES = (
+    "$job_directory/tool_script.sh:ro,$job_directory/inputs:ro,$job_directory/configs:ro,"
+    "$job_directory/unstructured:ro,$job_directory/outputs:rw,$tool_directory:ro,$working_directory:rw,"
+    "$_GALAXY_JOB_TMP_DIR:rw"
+)
+
+
+def _container(volumes=None, container_id="docker://busybox:1.36", tool_data_path=None, **destination):
+    job_info = JobInfo(
+        working_directory=f"{JOB_DIRECTORY}/working",
+        tool_directory=f"{JOB_DIRECTORY}/tool_files",
+        job_directory=JOB_DIRECTORY,
+        tmp_directory="/srv/galaxy/tmp",
+        home_directory=None,
+        job_directory_type="pulsar",
+        output_paths=set(),
+    )
+    destination_info = dict(destination)
+    if volumes is not None:
+        destination_info["singularity_volumes"] = volumes
+    return SingularityContainer(
+        container_id, AppInfo(tool_data_path=tool_data_path), ToolInfo(), destination_info, job_info, None
+    )
+
+
+@pytest.mark.parametrize(
+    "container,unreachable",
+    [
+        # Galaxy's defaults add host index directories even for a Pulsar job directory.
+        (_container(tool_data_path="/srv/galaxy/tool-data"), ["/srv/galaxy/tool-data"]),
+        (_container(README_VOLUMES, tool_data_path="/srv/galaxy/tool-data"), []),
+        (_container(f"{README_VOLUMES},/cvmfs/data.galaxyproject.org/byhand:ro,$SCRATCH/refs:ro"), []),
+        (_container("/tmp/apptainer-work:rw"), []),
+        (_container("$job_directory/../../../etc:/etc:ro"), ["/scratch/07/alice/etc"]),
+        (_container("/tmp/../srv/galaxy/tool-data:ro"), ["/srv/galaxy/tool-data"]),
+        (_container("/tmpfoo:ro,/cvmfs-like/data:ro"), ["/tmpfoo", "/cvmfs-like/data"]),
+        (_container("$tmp_directory:rw"), ["/srv/galaxy/tmp"]),
+        (_container("tool-data:ro"), ["tool-data"]),
+        # Not another job's directory either.
+        (_container(f"{JOBS_DIRECTORY}/8/outputs:ro"), [f"{JOBS_DIRECTORY}/8/outputs"]),
+        (_container(README_VOLUMES, container_id="/srv/galaxy/images/busybox.sif"), ["/srv/galaxy/images/busybox.sif"]),
+        (_container(README_VOLUMES, container_id="/cvmfs/singularity.galaxyproject.org/b/busybox:1.36"), []),
+        (
+            _container(
+                "/work/02231/shared/refs/hg38:ro,/work/02231/other:ro",
+                tapis_allowed_bind_prefixes="/work/02231/shared/refs/,/corral/data",
+            ),
+            ["/work/02231/other"],
+        ),
+        (
+            _container("/corral/data/x:ro", tapis_allowed_bind_prefixes=["/corral/data"]),
+            [],
+        ),
+    ],
+)
+def test_bind_guard(container, unreachable):
+    assert pulsar_tapis_runner.unreachable_container_paths(container, JOB_DIRECTORY) == unreachable
+
+
+def test_bind_guard_fails_the_job_readably(tmp_path, monkeypatch):
+    container = _container(tool_data_path="/srv/galaxy/tool-data")
+    found = []
+
+    def find_container(self, job_wrapper, **kwds):
+        found.append(kwds)
+        return container
+
+    monkeypatch.setattr(BaseJobRunner, "_find_container", find_container)
+    runner = _runner()
+    job_wrapper = FakeJobWrapper(tmp_path)
+
+    with pytest.raises(ContainerRequiredException) as exc_info:
+        runner._find_container(job_wrapper, compute_job_directory=JOB_DIRECTORY)
+    assert str(exc_info.value) == (
+        "container binds reference paths that don't exist on the execution system: /srv/galaxy/tool-data"
+    )
+
+    container.destination_info["singularity_volumes"] = README_VOLUMES
+    assert runner._find_container(job_wrapper, compute_job_directory=JOB_DIRECTORY) is container
+    monkeypatch.setattr(BaseJobRunner, "_find_container", lambda self, job_wrapper, **kwds: None)
+    assert runner._find_container(job_wrapper, compute_job_directory=JOB_DIRECTORY) is None
+
+
+def test_bind_guard_checks_the_image_path_the_far_side_gets():
+    container = _container(README_VOLUMES, container_id="/srv/galaxy/images/busybox.sif")
+    rewrites = {"/srv/galaxy/images/busybox.sif": "/cvmfs/singularity.galaxyproject.org/b/busybox:1.36"}
+    compute_environment: Any = SimpleNamespace(container_path_rewrite=rewrites.get)
+    assert pulsar_tapis_runner.unreachable_container_paths(container, JOB_DIRECTORY, compute_environment) == []
+    compute_environment.container_path_rewrite = lambda path: None
+    assert pulsar_tapis_runner.unreachable_container_paths(container, JOB_DIRECTORY, compute_environment) == [
+        "/srv/galaxy/images/busybox.sif"
+    ]

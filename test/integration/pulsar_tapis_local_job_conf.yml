@@ -41,6 +41,8 @@ execution:
       docker_enabled: true
       require_container: true
       docker_net: "none"
+      # Galaxy's defaults add host index directories, which the runner refuses to bind.
+      docker_volumes: "$$job_directory/tool_script.sh:ro,$$job_directory/inputs:ro,$$job_directory/configs:ro,$$job_directory/unstructured:ro,$$job_directory/outputs:rw,$$tool_directory:ro,$$working_directory:rw"
 
 tools:
 - id: cat
