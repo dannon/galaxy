@@ -111,6 +111,8 @@ class TapisTransport(Protocol):
 
     def cancel_job(self, uuid: str, *, token: str) -> None: ...
 
+    def get_system(self, system_id: str, *, token: str) -> dict[str, Any]: ...
+
 
 class PulsarOutputNotFound(Exception):
     """A declared output isn't on the execution system.

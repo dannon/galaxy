@@ -10,6 +10,10 @@ import pytest
 
 from galaxy.jobs.runners.util.tapis.client import TapisApiError
 from galaxy.jobs.runners.util.tapis.local_client import LocalTapisClient
+from galaxy.jobs.runners.util.tapis.systems import (
+    PerUserSystemError,
+    require_per_user_system,
+)
 from galaxy.jobs.runners.util.tapis.testing import FAKE_ACCESS_TOKEN
 
 TOKEN = FAKE_ACCESS_TOKEN
@@ -171,3 +175,9 @@ def test_cancel_leaves_nothing_to_run_after_it(tmp_path):
 def test_jobs_outlive_the_client(tmp_path):
     uuid = _submit(_client(), tmp_path, "true")
     assert _wait_for(_client(), uuid, {"FINISHED", "FAILED"}) == "FINISHED"
+
+
+def test_systems_pass_the_per_user_check():
+    require_per_user_system(_client(), SYSTEM, TOKEN)
+    with pytest.raises(PerUserSystemError):
+        require_per_user_system(_client(), SYSTEM, "a real user's token")

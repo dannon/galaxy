@@ -92,9 +92,10 @@ class FakeResolver:
 class FakeTapisClient:
     """Just the Tapis calls polling, failing and stopping a job make."""
 
-    def __init__(self, status="RUNNING", cancel_error: Exception | None = None):
+    def __init__(self, status="RUNNING", cancel_error: Exception | None = None, system: Any = None):
         self.status = status
         self.cancel_error = cancel_error
+        self.system = system if system is not None else {"effectiveUserId": "${apiUserId}"}
         self.calls: list[tuple[Any, ...]] = []
         self.tokens: set[str] = set()
 
@@ -118,6 +119,12 @@ class FakeTapisClient:
         self._record(token, "cancel", uuid)
         if self.cancel_error:
             raise self.cancel_error
+
+    def get_system(self, system_id, *, token):
+        self._record(token, "get_system", system_id)
+        if isinstance(self.system, Exception):
+            raise self.system
+        return self.system
 
 
 def _app():
@@ -658,12 +665,30 @@ def test_stopped_job_is_cancelled_and_finished(tmp_path):
     assert finished == [job_state]
 
 
-def test_token_failure_fails_job_readably(tmp_path):
-    error = TapisTokenError(TapisTokenError.NO_LINKED_IDENTITY, "no Tapis identity for alice@example.org")
-    job_wrapper: Any = FakeJobWrapper(tmp_path, state=model.Job.states.QUEUED)
+def _queued_job_wrapper(tmp_path, destination_params=None):
+    """A job reaching queue_job for the first time: no external id yet."""
+    job_wrapper: Any = FakeJobWrapper(tmp_path, destination_params, state=model.Job.states.QUEUED)
     job_wrapper.app = _app()
     job_wrapper.tool = SimpleNamespace(old_id="cat1")
     job_wrapper.job.job_runner_external_id = None
+    return job_wrapper
+
+
+def _record_prepared_jobs(runner):
+    """Stop queue_job at PulsarJobRunner's prepare step, recording who got there."""
+    prepared: list[Any] = []
+
+    def prepare_job(job_wrapper, job_destination):
+        prepared.append(job_wrapper)
+        return None, None, None, None, None, None
+
+    runner._PulsarJobRunner__prepare_job = prepare_job
+    return prepared
+
+
+def test_token_failure_fails_job_readably(tmp_path):
+    error = TapisTokenError(TapisTokenError.NO_LINKED_IDENTITY, "no Tapis identity for alice@example.org")
+    job_wrapper = _queued_job_wrapper(tmp_path)
     tapis = FakeTapisClient()
     runner = _runner(tapis=tapis, token_source=FakeTokenSource(error))
 
@@ -673,3 +698,46 @@ def test_token_failure_fails_job_readably(tmp_path):
     assert job_wrapper.fail_calls == [((str(error),), {})]
     assert runner.work_queue.empty()
     assert tapis.calls == []
+
+
+@pytest.mark.parametrize(
+    "system",
+    [
+        {"effectiveUserId": "galaxy"},
+        {"effectiveUserId": "${apiUserId}", "isDynamicEffectiveUser": "false"},
+        TapisTransientError(503, "service unavailable"),
+    ],
+    ids=["static-user", "static-flag", "unreadable"],
+)
+def test_per_user_system_check_failure_readable(tmp_path, caplog, system):
+    job_wrapper = _queued_job_wrapper(tmp_path, {"exec_system_id": "shared-system"})
+    tapis = FakeTapisClient(system=system)
+    runner = _runner(tapis=tapis)
+    prepared = _record_prepared_jobs(runner)
+
+    with caplog.at_level(logging.ERROR):
+        runner.queue_job(job_wrapper)
+
+    ((args, kwds),) = job_wrapper.fail_calls
+    assert "misconfigured" in args[0] and "administrator" in args[0]
+    assert prepared == []
+    assert runner.work_queue.empty()
+    # The destination's own system is the one checked, and nothing is staged on it.
+    assert tapis.calls == [("get_system", "shared-system")]
+    assert tapis.tokens == {TOKEN}
+    assert "shared-system" in caplog.text
+    assert TOKEN not in caplog.text
+
+
+def test_per_user_system_check_passes_once_per_system(tmp_path):
+    tapis = FakeTapisClient(system={"effectiveUserId": "alice", "isDynamicEffectiveUser": True})
+    runner = _runner(tapis=tapis)
+    prepared = _record_prepared_jobs(runner)
+    first, second = _queued_job_wrapper(tmp_path), _queued_job_wrapper(tmp_path)
+
+    runner.queue_job(first)
+    runner.queue_job(second)
+
+    assert prepared == [first, second]
+    assert first.fail_calls == second.fail_calls == []
+    assert tapis.calls == [("get_system", SYSTEM)]
