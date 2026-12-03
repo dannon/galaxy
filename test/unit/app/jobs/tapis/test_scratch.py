@@ -64,6 +64,8 @@ def test_resolve_caches(tmp_path):
     assert request["appId"] == "app"
     assert request["appVersion"] == "0.1"
     assert request["execSystemId"] == "dbaker-ls6"
+    # An instant /bin/true on the login node, not a Slurm job.
+    assert request["jobType"] == "FORK"
     probe_dir = f"HOST_EVAL($SCRATCH){PROBE_SUFFIX}"
     assert request["execSystemExecDir"] == probe_dir
     assert request["execSystemOutputDir"] == probe_dir

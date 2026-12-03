@@ -210,6 +210,8 @@ def test_launch_request_shape():
     wrapper = f"{CONTROL_DIR}/{pulsar_remote.WRAPPER_FILE}"
     assert request["appId"] == "dbaker-galaxy-runner-test"
     assert request["appVersion"] == "0.1"
+    # The generic app defaults to FORK, which would run the job on the login node.
+    assert request["jobType"] == "BATCH"
     assert request["execSystemId"] == SYSTEM
     assert request["execSystemExecDir"] == CONTROL_DIR
     assert request["execSystemInputDir"] == CONTROL_DIR
@@ -274,6 +276,32 @@ def test_launch_queue_shorthand():
     assert request["execSystemLogicalQueue"] == "normal"
     assert "maxMinutes" not in request
     assert "schedulerOptions" not in request["parameterSet"]
+
+
+def test_launch_job_type_fork_override():
+    tapis, client = _client(params=_params(tapis_job_params={"jobType": "FORK"}))
+
+    _launch(client)
+
+    request = tapis.submits[0]
+    assert request["jobType"] == "FORK"
+    assert validate_submit_request(request) == []
+
+
+def test_launch_batch_without_queue_sends_none():
+    tapis, client = _client(params=_params(tapis_job_params={}))
+
+    _launch(client)
+
+    request = tapis.submits[0]
+    assert request["jobType"] == "BATCH"
+    assert "execSystemLogicalQueue" not in request
+
+
+@pytest.mark.parametrize("job_type", ["batch", "fork", "SLURM", "", 1])
+def test_invalid_job_type_rejected_at_construction(job_type):
+    with pytest.raises(ValueError, match="jobType"):
+        _client(params=_params(tapis_job_params={"jobType": job_type}))
 
 
 def test_launch_rejects_container_info():

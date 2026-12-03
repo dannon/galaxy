@@ -65,6 +65,9 @@ DEFAULT_MANAGER = "_default_"
 # The app config's own values win over these so each job keeps its own persistence.
 _PROTECTED_APP_CONFIG_KEYS = ("staging_directory", "persistence_directory")
 _RESOURCE_KEYS = ("maxMinutes", "nodeCount", "coresPerNode")
+# Always sent: the generic app defaults to FORK, which runs the job on the login node.
+DEFAULT_JOB_TYPE = "BATCH"
+_JOB_TYPES = ("BATCH", "FORK")
 
 _PULSAR_STATUS = {
     TapisJobStatus.PENDING: "queued",
@@ -217,6 +220,9 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         self.app_version: str | None = params.get("app_version")
         self.pulsar_venv: str | None = params.get("pulsar_venv")
         self.tapis_job_params: dict[str, Any] = dict(params.get("tapis_job_params") or {})
+        self.job_type = self.tapis_job_params.get("jobType", DEFAULT_JOB_TYPE)
+        if self.job_type not in _JOB_TYPES:
+            raise ValueError(f"tapis_job_params jobType must be one of {', '.join(_JOB_TYPES)}, got {self.job_type!r}")
         self._made_directories: set[str] = set()
         self._full_status: dict[str, Any] | None = None
         self._clean_succeeded = False
@@ -529,6 +535,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
             "name": f"galaxy-pulsar-{self.job_id}",
             "appId": self.app_id,
             "appVersion": self.app_version,
+            "jobType": self.job_type,
             "execSystemId": self.exec_system_id,
             # All three in the job's own control dir, so Tapis writes nothing outside it.
             "execSystemExecDir": control_dir,
