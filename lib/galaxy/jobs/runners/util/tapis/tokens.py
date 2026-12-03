@@ -352,10 +352,27 @@ def load_token_map(value: str | None) -> dict[str, Any]:
             mapping = cast(dict[str, Any], json.load(fh))
     else:
         mapping = cast(dict[str, Any], json.loads(value))
-    for entry in mapping.values():
-        if isinstance(entry, dict) and isinstance(entry.get("access_token"), str):
+    for key, entry in mapping.items():
+        if not isinstance(entry, dict):
+            continue
+        if isinstance(entry.get("access_token"), str):
             entry["access_token"] = entry["access_token"].strip()
+        if entry.get("expires_at") is not None:
+            entry["expires_at"] = _parse_expires_at(key, entry["expires_at"])
     return mapping
+
+
+def _parse_expires_at(key: str, value: Any) -> datetime:
+    """JSON can only give an expiry as ISO 8601 text or epoch seconds; token code compares datetimes."""
+    try:
+        if isinstance(value, str):
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return datetime.fromtimestamp(value, tz=UTC)
+    except (ValueError, OverflowError, OSError):
+        pass
+    raise ValueError(f"token_map entry for {key!r} has an unreadable expires_at")
 
 
 def require_header_safe_token(token: str) -> None:
