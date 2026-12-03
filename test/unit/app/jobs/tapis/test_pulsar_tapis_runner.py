@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import queue
+import traceback
 from types import SimpleNamespace
 from typing import (
     Any,
@@ -75,15 +76,16 @@ RUNNER_PARAMS = dict(
 
 
 class FakeTokenSource:
-    def __init__(self, error: Exception | None = None):
+    def __init__(self, error: Exception | None = None, token: str = TOKEN):
         self.error = error
+        self.token = token
         self.users: list[Any] = []
 
     def get_user_token(self, user):
         self.users.append(user)
         if self.error:
             raise self.error
-        return UserTapisToken(access_token=TOKEN, tapis_username=USERNAME)
+        return UserTapisToken(access_token=self.token, tapis_username=USERNAME)
 
 
 class FakeResolver:
@@ -570,6 +572,22 @@ def test_resolver_error_text_never_carries_the_token(tmp_path):
         runner.get_client_from_state(_job_state(FakeJobWrapper(tmp_path)))
     assert "scratch_unresolved" in str(exc_info.value)
     assert TOKEN not in str(exc_info.value)
+
+
+def test_resolver_error_traceback_never_carries_the_token(tmp_path):
+    runner = _runner(resolver=FakeResolver(ValueError(f"bad response for {TOKEN}")), jobs_directory=None)
+    with pytest.raises(PulsarClientTransportError) as exc_info:
+        runner.get_client_from_state(_job_state(FakeJobWrapper(tmp_path)))
+    assert TOKEN not in "".join(traceback.format_exception(exc_info.value))
+
+
+@pytest.mark.parametrize("token", [f"{TOKEN}\n", f" {TOKEN}", f"{TOKEN[:4]}\r\n{TOKEN[4:]}", f"{TOKEN}\x00"])
+def test_token_unfit_for_a_header_is_a_token_error(tmp_path, token):
+    runner = _runner(token_source=FakeTokenSource(token=token))
+    with pytest.raises(TapisTokenError) as exc_info:
+        runner.get_client_from_wrapper(FakeJobWrapper(tmp_path))
+    assert exc_info.value.code == TapisTokenError.NO_TOKEN
+    assert TOKEN[4:] not in "".join(traceback.format_exception(exc_info.value))
 
 
 def test_client_from_state_config_error_is_logged_and_finishes(tmp_path, caplog):

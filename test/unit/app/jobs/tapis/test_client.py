@@ -7,7 +7,9 @@ the job, files and permission surface the runner depends on.
 """
 
 import json
+import logging
 import os
+import traceback
 
 import pytest
 import requests
@@ -619,3 +621,19 @@ def test_content_decoding_error_is_transient():
     client, _ = make_client(handler=handler)
     with pytest.raises(TapisTransientError):
         client.get_status("JOB-1", token=TOKEN)
+
+
+@pytest.mark.parametrize("token", ["\nSYNTHETIC-TOKEN-XYZ", "SYNTHETIC-TOKEN-XYZ\n", "SYNTH\r\nSYNTHETIC-TOKEN-XYZ"])
+def test_rejected_header_never_reaches_a_traceback_or_log(token, caplog):
+    # A real requests session: it refuses the header value before connecting, and
+    # its exception message quotes the value.
+    client = TapisClient("http://127.0.0.1:9", TENANT, timeout=2)
+    with pytest.raises(TapisApiError) as exc_info:
+        client.get_status("JOB-1", token=token)
+
+    formatted = "".join(traceback.format_exception(exc_info.value))
+    assert "SYNTHETIC-TOKEN-XYZ" not in formatted
+    with caplog.at_level(logging.ERROR):
+        logging.getLogger(__name__).error("status check failed", exc_info=exc_info.value)
+    assert "status check failed" in caplog.text
+    assert "SYNTHETIC-TOKEN-XYZ" not in caplog.text

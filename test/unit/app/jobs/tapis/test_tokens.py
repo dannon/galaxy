@@ -16,6 +16,7 @@ import types
 import pytest
 
 from galaxy.jobs.runners.util.tapis.tokens import (
+    load_token_map,
     OIDCTokenSource,
     StaticMapTokenSource,
     TapisTokenError,
@@ -192,3 +193,10 @@ def test_static_map_refuses_a_token_for_a_different_user():
 def test_static_map_returns_the_bound_identity():
     source = StaticMapTokenSource({"a@example.org": {"tapis_username": "alice", "access_token": _jwt("alice")}})
     assert source.get_user_token({"email": "a@example.org"}).tapis_username == "alice"
+
+
+def test_load_token_map_strips_surrounding_whitespace_from_tokens(tmp_path):
+    # A token pasted into a file usually brings its trailing newline along.
+    path = tmp_path / "tokens.json"
+    path.write_text(json.dumps({"alice@example.org": {"access_token": " abc.def.ghi\n", "tapis_username": "alice"}}))
+    assert load_token_map(str(path))["alice@example.org"]["access_token"] == "abc.def.ghi"
