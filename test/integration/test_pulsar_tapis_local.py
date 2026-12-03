@@ -246,7 +246,12 @@ class TestPulsarTapisLocalIntegration(PulsarTapisLocalTestCase):
             # Exits 4 under pulsar_tapis_tool_error, then is resubmitted to an environment where it exits 0.
             response = self.dataset_populator.run_tool("exit_code_from_env", {"input": 5}, history_id)
             job_id = response["jobs"][0]["id"]
-            self.dataset_populator.wait_for_job(job_id, assert_ok=True)
+            # wait_for_job stops on "resubmitted", which lasts until the handler requeues the job.
+            deadline = time.time() + 60
+            while (state := self.dataset_populator.wait_for_job(job_id)) == "resubmitted":
+                assert time.time() < deadline, "job was never requeued after its resubmission"
+                time.sleep(0.5)
+            assert state == "ok", self._job(job_id)
             job = self._job(job_id)
             assert job["exit_code"] == 0
             sa_session = self._app.model.session
