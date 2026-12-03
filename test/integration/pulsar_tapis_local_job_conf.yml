@@ -1,0 +1,37 @@
+# A string.Template: test_pulsar_tapis_local.py fills in the per-run directories.
+runners:
+  local:
+    load: galaxy.jobs.runners.local:LocalJobRunner
+  pulsar_tapis:
+    load: galaxy.jobs.runners.pulsar_tapis:PulsarTapisJobRunner
+    tapis_client: local
+    token_source: fake
+    exec_system_id: local
+    generic_app_id: local-pulsar-wrapper
+    generic_app_version: "0.1"
+    pulsar_venv: ${pulsar_venv}
+    jobs_directory: ${jobs_directory}
+
+execution:
+  default: pulsar_tapis
+  environments:
+    local:
+      runner: local
+    pulsar_tapis:
+      runner: pulsar_tapis
+    pulsar_tapis_bad_venv:
+      runner: pulsar_tapis
+      pulsar_venv: ${bad_venv}
+    user_defined:
+      runner: pulsar_tapis
+      docker_enabled: true
+      require_container: true
+      docker_net: "none"
+
+tools:
+- id: cat
+  environment: pulsar_tapis_bad_venv
+- class: local
+  environment: local
+- class: user_defined
+  environment: user_defined

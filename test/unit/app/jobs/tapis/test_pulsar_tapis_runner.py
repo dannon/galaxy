@@ -3,6 +3,7 @@
 import base64
 import json
 import logging
+import os
 import queue
 from types import SimpleNamespace
 from typing import (
@@ -21,11 +22,13 @@ from galaxy.jobs.runners import (
 )
 from galaxy.jobs.runners.pulsar import PARAMETER_SPECIFICATION_IGNORED
 from galaxy.jobs.runners.pulsar_tapis import PulsarTapisJobRunner
+from galaxy.jobs.runners.util.tapis import testing
 from galaxy.jobs.runners.util.tapis.client import (
     TapisApiError,
     TapisClient,
     TapisTransientError,
 )
+from galaxy.jobs.runners.util.tapis.local_client import LocalTapisClient
 from galaxy.jobs.runners.util.tapis.pulsar_client import (
     TapisPulsarClientManager,
     TapisPulsarJobClient,
@@ -234,12 +237,29 @@ def test_runner_params_are_validated(name, value):
         PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, name: value})
 
 
-def test_local_client_and_fake_token_source_are_declared_but_not_built():
-    with pytest.raises(NotImplementedError):
-        PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, "token_source": "fake"})
-    runner = PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, "tapis_client": "local"})
-    with pytest.raises(NotImplementedError):
-        runner._init_client_manager()
+def test_fake_token_source_is_built():
+    runner = PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, "token_source": "fake", "token_map": None})
+    assert isinstance(runner._token_source, testing.FakeTokenSource)
+    token = runner._token_source.get_user_token(model.User(email=EMAIL))
+    assert token == UserTapisToken(access_token=testing.FAKE_ACCESS_TOKEN, tapis_username=testing.FAKE_TAPIS_USERNAME)
+
+
+def test_local_client_is_built_with_galaxy_lib_on_the_wrapper_path():
+    params = {**RUNNER_PARAMS, "tapis_client": "local", "tapis_base_url": None}
+    runner = PulsarTapisJobRunner(_app(), 1, **{key: value for key, value in params.items() if value is not None})
+    runner._init_client_manager()
+    tapis = runner.client_manager.tapis_client
+    assert isinstance(tapis, LocalTapisClient)
+    # runners -> jobs -> galaxy -> lib
+    galaxy_lib = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(pulsar_tapis_runner.__file__))))
+    assert tapis.python_path == galaxy_lib
+    assert runner.client_manager.wrapper_pythonpath == galaxy_lib
+
+
+def test_http_client_puts_nothing_on_the_wrapper_path():
+    runner = PulsarTapisJobRunner(_app(), 1, **RUNNER_PARAMS)
+    runner._init_client_manager()
+    assert runner.client_manager.wrapper_pythonpath is None
 
 
 def test_runner_params_never_logged(caplog):

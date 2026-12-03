@@ -2,6 +2,10 @@
 
 import json
 import logging
+from typing import (
+    Any,
+    cast,
+)
 
 import pytest
 import yaml
@@ -242,6 +246,20 @@ def test_launch_uploads_wrapper_and_status_script():
     assert wrapper == pulsar_remote.render_wrapper(job_directory=JOB_DIR, pulsar_venv=VENV, job_id=JOB_ID)
     status_script = tapis.uploads[f"{CONTROL_DIR}/{pulsar_remote.STATUS_SCRIPT_FILE}"].decode()
     assert "def write_full_status" in status_script
+    assert "PYTHONPATH" not in wrapper
+
+
+def test_launch_wrapper_carries_the_managers_pythonpath():
+    tapis = RecordingTapisClient()
+    manager = TapisPulsarClientManager(cast(Any, tapis), wrapper_pythonpath="/opt/galaxy/lib")
+    client = manager.get_client(_params(), JOB_ID, identity=_identity())
+
+    _launch(client)
+
+    wrapper = tapis.uploads[f"{CONTROL_DIR}/{pulsar_remote.WRAPPER_FILE}"].decode()
+    assert wrapper == pulsar_remote.render_wrapper(
+        job_directory=JOB_DIR, pulsar_venv=VENV, job_id=JOB_ID, pythonpath="/opt/galaxy/lib"
+    )
 
 
 def test_launch_queue_shorthand():
