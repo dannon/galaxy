@@ -1,0 +1,288 @@
+"""Pulsar-over-Tapis client: staging into the Pulsar job directory and launching the Tapis job."""
+
+import json
+import logging
+
+import pytest
+import yaml
+from pulsar.client.action_mapper import FileActionMapper
+from pulsar.client.util import ExternalId
+
+from galaxy.jobs.runners.util.tapis import pulsar_remote
+from galaxy.jobs.runners.util.tapis.client import TapisTransientError
+from galaxy.jobs.runners.util.tapis.pulsar_client import (
+    TapisIdentity,
+    TapisPulsarClientManager,
+)
+from galaxy.jobs.runners.util.tapis.validate import validate_submit_request
+
+JOBS_DIRECTORY = "/scratch/07/alice/galaxy/pulsar"
+JOB_ID = "42"
+JOB_DIR = f"{JOBS_DIRECTORY}/{JOB_ID}"
+CONTROL_DIR = f"{JOB_DIR}/_tapis"
+SYSTEM = "dbaker-ls6"
+VENV = "/work/02231/dbaker/ls6/galaxy-pulsar/venv-0.16.2"
+TAPIS_UUID = "0b1e5d6c-1111-2222-3333-444455556666-007"
+
+
+class RecordingTapisClient:
+    def __init__(self, submit_error=None):
+        self.calls = []
+        self.uploads = {}
+        self.submits = []
+        self.tokens = set()
+        self.submit_error = submit_error
+
+    def files_mkdir(self, system_id, path, *, token):
+        self.tokens.add(token)
+        self.calls.append(("mkdir", system_id, path))
+
+    def files_upload(self, system_id, path, content, *, token):
+        assert isinstance(content, bytes)
+        self.tokens.add(token)
+        self.calls.append(("upload", system_id, path))
+        self.uploads[path] = content
+
+    def files_upload_from(self, system_id, path, local_path, *, token):
+        self.tokens.add(token)
+        self.calls.append(("upload", system_id, path))
+        with open(local_path, "rb") as fh:
+            self.uploads[path] = fh.read()
+
+    def submit_job(self, request, *, token):
+        self.tokens.add(token)
+        self.calls.append(("submit",))
+        self.submits.append(request)
+        if self.submit_error:
+            raise self.submit_error
+        return {"uuid": TAPIS_UUID, "status": "PENDING"}
+
+
+def _params(**extra):
+    params = {
+        "exec_system_id": SYSTEM,
+        "app_id": "dbaker-galaxy-runner-test",
+        "app_version": "0.1",
+        "pulsar_venv": VENV,
+        "default_file_action": "transfer",
+        "tapis_job_params": {
+            "execSystemLogicalQueue": "development",
+            "schedulerOptions": ["-A BIR26001"],
+            "maxMinutes": "30",
+            "nodeCount": 1,
+            "coresPerNode": 4,
+        },
+    }
+    params.update(extra)
+    return params
+
+
+def _identity(token="user-token"):
+    return TapisIdentity(username="alice", token=token, jobs_directory=JOBS_DIRECTORY)
+
+
+def _client(tapis=None, params=None, identity=None, **kwds):
+    tapis = tapis or RecordingTapisClient()
+    manager = TapisPulsarClientManager(tapis)
+    client = manager.get_client(params or _params(), JOB_ID, identity=identity or _identity(), **kwds)
+    return tapis, client
+
+
+def _launch(client, **kwds):
+    kwds.setdefault("job_config", {"touch_outputs": ["dataset_7.dat"]})
+    return client.launch("cat inputs/dataset_1.dat > outputs/dataset_7.dat", **kwds)
+
+
+def test_put_file_uploads_into_pulsar_job_dir(tmp_path):
+    local = tmp_path / "dataset_1.dat"
+    local.write_bytes(b"ACGT\n")
+    tapis, client = _client()
+
+    response = client.put_file(str(local), "input")
+
+    remote = f"{JOB_DIR}/inputs/dataset_1.dat"
+    assert response == {"path": remote}
+    assert tapis.calls[:2] == [("mkdir", SYSTEM, JOB_DIR), ("mkdir", SYSTEM, f"{JOB_DIR}/inputs")]
+    assert tapis.uploads[remote] == b"ACGT\n"
+    assert tapis.tokens == {"user-token"}
+
+
+def test_put_file_contents_and_mkdir_once_per_directory(tmp_path):
+    tapis, client = _client()
+
+    client.put_file(str(tmp_path / "galaxy.json"), "config", contents="rewritten")
+    client.put_file(str(tmp_path / "other.json"), "config", contents="more")
+    client.put_file(str(tmp_path / "tool.xml"), "tool", name="sub/tool.xml", contents=b"<tool/>")
+
+    assert tapis.uploads[f"{JOB_DIR}/configs/galaxy.json"] == b"rewritten"
+    assert tapis.uploads[f"{JOB_DIR}/configs/other.json"] == b"more"
+    assert tapis.uploads[f"{JOB_DIR}/tool_files/sub/tool.xml"] == b"<tool/>"
+    assert [c[2] for c in tapis.calls if c[0] == "mkdir"] == [
+        JOB_DIR,
+        f"{JOB_DIR}/configs",
+        f"{JOB_DIR}/tool_files/sub",
+    ]
+
+
+def test_launch_message_includes_touch_outputs():
+    tapis, client = _client()
+
+    _launch(client, job_config={"touch_outputs": ["dataset_7.dat", "dataset_8.dat"]})
+
+    message = json.loads(tapis.uploads[f"{CONTROL_DIR}/{pulsar_remote.LAUNCH_FILE}"])
+    assert message["touch_outputs"] == ["dataset_7.dat", "dataset_8.dat"]
+    assert message["job_id"] == JOB_ID
+    assert message["command_line"].startswith("cat ")
+
+
+def test_launch_drops_resubmission_count():
+    tapis, client = _client(params=_params(resubmission_count=1))
+
+    _launch(client)
+
+    message = json.loads(tapis.uploads[f"{CONTROL_DIR}/{pulsar_remote.LAUNCH_FILE}"])
+    assert "resubmission_count" not in message
+
+
+def test_launch_passes_cvmfsexec_through():
+    cvmfsexec = {"path": "/work/x/cvmfsexec", "repositories": ["singularity.galaxyproject.org"], "mode": "mountrepo"}
+    tapis, client = _client(params=_params(cvmfsexec=cvmfsexec))
+
+    _launch(client)
+
+    message = json.loads(tapis.uploads[f"{CONTROL_DIR}/{pulsar_remote.LAUNCH_FILE}"])
+    assert message["cvmfsexec"] == cvmfsexec
+
+
+def test_no_secrets_reach_ls6(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    galaxy = "https://galaxy.example.org/api/jobs/f2db41e1fa331b3e"
+    identity = _identity(token="SENTINEL_TOKEN")
+    tapis, client = _client(
+        identity=identity,
+        files_endpoint=f"{galaxy}/files?job_key=SENTINEL_KEY",
+        token_endpoint=f"{galaxy}/oidc-tokens?job_key=SENTINEL_KEY",
+    )
+    local = tmp_path / "dataset_1.dat"
+    local.write_bytes(b"ACGT\n")
+    client.put_file(str(local), "input")
+    client.put_file(str(tmp_path / "cfg"), "config", contents="x")
+
+    # Galaxy builds remote_staging from the client, so this is the path the job key would take.
+    remote_staging = {"action_mapper": FileActionMapper(client).to_dict(), "client_outputs": {}}
+    _launch(client, remote_staging=remote_staging, token_endpoint=f"{galaxy}/oidc-tokens?job_key=SENTINEL_KEY")
+
+    assert tapis.submits
+    assert tapis.tokens == {"SENTINEL_TOKEN"}
+    for sentinel in ("SENTINEL_TOKEN", "SENTINEL_KEY"):
+        for path, content in tapis.uploads.items():
+            assert sentinel.encode() not in content, path
+        assert sentinel not in json.dumps(tapis.submits)
+        assert sentinel not in json.dumps(client.destination_params, default=str)
+        assert sentinel not in caplog.text
+    assert "SENTINEL_TOKEN" not in repr(identity)
+    assert "SENTINEL_TOKEN" not in repr(client)
+
+
+def test_launch_request_shape():
+    tapis, client = _client()
+
+    external_id = _launch(client)
+
+    assert isinstance(external_id, ExternalId)
+    assert external_id.external_id == TAPIS_UUID
+    request = tapis.submits[0]
+    assert validate_submit_request(request) == []
+    wrapper = f"{CONTROL_DIR}/{pulsar_remote.WRAPPER_FILE}"
+    assert request["appId"] == "dbaker-galaxy-runner-test"
+    assert request["appVersion"] == "0.1"
+    assert request["execSystemId"] == SYSTEM
+    assert request["execSystemExecDir"] == CONTROL_DIR
+    assert request["execSystemInputDir"] == CONTROL_DIR
+    assert request["execSystemOutputDir"] == CONTROL_DIR
+    # Archiving onto the output dir itself: Tapis does no archive transfer.
+    assert request["archiveSystemId"] == SYSTEM
+    assert request["archiveSystemDir"] == CONTROL_DIR
+    assert request["archiveOnAppError"] is True
+    assert "archiveFilter" not in request["parameterSet"]
+    assert request["parameterSet"]["appArgs"] == [{"name": "wrapperPath", "arg": wrapper}]
+    assert request["parameterSet"]["schedulerOptions"] == [{"name": "opt0", "arg": "-A BIR26001"}]
+    assert request["execSystemLogicalQueue"] == "development"
+    assert request["maxMinutes"] == 30
+    assert request["nodeCount"] == 1
+    assert request["coresPerNode"] == 4
+    assert request["tags"] == [f"galaxy-job:{JOB_ID}"]
+
+    control_files = {
+        pulsar_remote.LAUNCH_FILE,
+        pulsar_remote.APP_CONFIG_FILE,
+        pulsar_remote.WRAPPER_FILE,
+        pulsar_remote.STATUS_SCRIPT_FILE,
+    }
+    submit_index = tapis.calls.index(("submit",))
+    uploaded_before = {c[2] for c in tapis.calls[:submit_index] if c[0] == "upload"}
+    assert {f"{CONTROL_DIR}/{name}" for name in control_files} <= uploaded_before
+    assert ("mkdir", SYSTEM, CONTROL_DIR) in tapis.calls[:submit_index]
+
+
+def test_launch_uploads_wrapper_and_status_script():
+    tapis, client = _client()
+
+    _launch(client)
+
+    wrapper = tapis.uploads[f"{CONTROL_DIR}/{pulsar_remote.WRAPPER_FILE}"].decode()
+    assert wrapper == pulsar_remote.render_wrapper(job_directory=JOB_DIR, pulsar_venv=VENV, job_id=JOB_ID)
+    status_script = tapis.uploads[f"{CONTROL_DIR}/{pulsar_remote.STATUS_SCRIPT_FILE}"].decode()
+    assert "def write_full_status" in status_script
+
+
+def test_launch_queue_shorthand():
+    params = _params(tapis_job_params={"queue": "normal"})
+    tapis, client = _client(params=params)
+
+    _launch(client)
+
+    request = tapis.submits[0]
+    assert request["execSystemLogicalQueue"] == "normal"
+    assert "maxMinutes" not in request
+    assert "schedulerOptions" not in request["parameterSet"]
+
+
+def test_launch_rejects_container_info():
+    tapis, client = _client()
+
+    with pytest.raises(ValueError, match="container"):
+        _launch(client, container_info={"container_id": "busybox", "guest_ports": None})
+
+    assert not tapis.submits
+
+
+def test_launch_merges_pulsar_app_config():
+    tapis, client = _client()
+
+    _launch(
+        client,
+        pulsar_app_config={
+            "staging_directory": "/somewhere/else",
+            "persistence_directory": "/shared/persist",
+            "tool_dependency_dir": "/deps",
+            "dependency_resolution": {"resolvers": [{"type": "conda"}]},
+        },
+    )
+
+    app_config = yaml.safe_load(tapis.uploads[f"{CONTROL_DIR}/{pulsar_remote.APP_CONFIG_FILE}"])
+    assert app_config["staging_directory"] == JOBS_DIRECTORY
+    assert app_config["persistence_directory"] == f"{CONTROL_DIR}/persist"
+    assert app_config["tool_dependency_dir"] == "/deps"
+    assert app_config["dependency_resolution"] == {"resolvers": [{"type": "conda"}]}
+    assert app_config["managers"] == {"_default_": {"type": "queued_python", "monitor": "background"}}
+
+
+def test_launch_transient_submit_error_propagates():
+    error = TapisTransientError(503, "service unavailable")
+    tapis, client = _client(tapis=RecordingTapisClient(submit_error=error))
+
+    with pytest.raises(TapisTransientError) as excinfo:
+        _launch(client)
+
+    assert excinfo.value is error
