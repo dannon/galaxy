@@ -36,6 +36,11 @@ PROBE_MAX_MINUTES = 5
 _SEP = "\t"
 
 
+def normalize_jobs_subdir(jobs_subdir: str) -> str:
+    # Shared with the runner so the probe path and the real jobs dir can't diverge.
+    return jobs_subdir.strip("/")
+
+
 class ScratchRootResolver:
     """Resolves and caches ``tapis_username -> $SCRATCH`` for one tenant and exec system."""
 
@@ -56,7 +61,7 @@ class ScratchRootResolver:
         self._app_id = app_id
         self._app_version = app_version
         self._cache_path = cache_path
-        self._suffix = f"/{jobs_subdir.strip('/')}/{PROBE_DIR_NAME}"
+        self._suffix = f"/{normalize_jobs_subdir(jobs_subdir)}/{PROBE_DIR_NAME}"
         self._key_locks: dict[str, threading.Lock] = {}
         self._key_locks_guard = threading.Lock()
 
@@ -90,14 +95,23 @@ class ScratchRootResolver:
             finally:
                 fcntl.flock(lockf.fileno(), fcntl.LOCK_UN)
 
+    def _cached(self, key: str, tapis_username: str) -> str | None:
+        # A hand-edited or corrupt entry is a miss, so it gets re-probed and overwritten.
+        value = self._load().get(key)
+        return value if isinstance(value, str) and self._valid(value, tapis_username) else None
+
+    @staticmethod
+    def _valid(scratch: str, tapis_username: str) -> bool:
+        return re.fullmatch(rf"/scratch/[0-9]+/{re.escape(tapis_username)}", scratch) is not None
+
     def resolve(self, tapis_username: str, token: UserTapisToken) -> str:
         key = self._key(tapis_username)
-        cached = self._load().get(key)
+        cached = self._cached(key, tapis_username)
         if cached:
             return cached
         # One probe per key even when several jobs of a new user queue at once.
         with self._key_lock(key):
-            cached = self._load().get(key)
+            cached = self._cached(key, tapis_username)
             if cached:
                 return cached
             scratch = self._probe(tapis_username, token)
@@ -135,7 +149,7 @@ class ScratchRootResolver:
         scratch = None
         if isinstance(exec_dir, str) and "HOST_EVAL" not in exec_dir and exec_dir.endswith(self._suffix):
             scratch = exec_dir[: -len(self._suffix)]
-        if scratch is None or not re.fullmatch(rf"/scratch/\d+/{re.escape(tapis_username)}", scratch):
+        if scratch is None or not self._valid(scratch, tapis_username):
             # The path is deliberately left out: it may belong to someone else.
             raise TapisTokenError(
                 TapisTokenError.SCRATCH_UNRESOLVED,

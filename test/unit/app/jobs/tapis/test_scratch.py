@@ -135,3 +135,30 @@ def test_concurrent_misses_submit_once(tmp_path):
 
     assert results == ["/scratch/07/alice"] * 4
     assert len(client.requests) == 1
+
+
+@pytest.mark.parametrize("bad", ["/scratch/07/mallory", "/etc", 5, None, "/scratch/٠١/alice"])
+def test_bad_cached_entry_is_reprobed_and_overwritten(tmp_path, bad):
+    client = FakeClient()
+    resolver = _resolver(client, tmp_path)
+    key = resolver._key("alice")
+    (tmp_path / "cache.json").write_text(json.dumps({key: bad}))
+
+    assert resolver.resolve("alice", _token()) == "/scratch/07/alice"
+    assert len(client.requests) == 1
+    assert json.loads((tmp_path / "cache.json").read_text())[key] == "/scratch/07/alice"
+
+
+def test_jobs_subdir_is_normalized_for_the_probe(tmp_path):
+    client = FakeClient()
+    resolver = ScratchRootResolver(
+        client,
+        tenant="cfde",
+        exec_system_id="s",
+        app_id="app",
+        app_version="0.1",
+        cache_path=str(tmp_path / "cache.json"),
+        jobs_subdir="/galaxy/pulsar/",
+    )
+    resolver.resolve("alice", _token())
+    assert client.requests[0]["execSystemExecDir"] == f"HOST_EVAL($SCRATCH){PROBE_SUFFIX}"

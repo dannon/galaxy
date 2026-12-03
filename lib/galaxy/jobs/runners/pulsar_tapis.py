@@ -39,7 +39,10 @@ from galaxy.jobs.runners.util.tapis.pulsar_client import (
     TapisPulsarClientManager,
     TapisPulsarJobClient,
 )
-from galaxy.jobs.runners.util.tapis.scratch import ScratchRootResolver
+from galaxy.jobs.runners.util.tapis.scratch import (
+    normalize_jobs_subdir,
+    ScratchRootResolver,
+)
 from galaxy.jobs.runners.util.tapis.systems import (
     PER_USER_SYSTEM_FAILURE,
     PerUserSystemError,
@@ -283,7 +286,7 @@ class PulsarTapisJobRunner(PulsarJobRunner):
                 raise TapisTokenError(
                     SCRATCH_UNRESOLVED, f"scratch lookup failed: {type(exc).__name__}: {detail}"
                 ) from exc
-            jobs_directory = posixpath.join(scratch, self.tapis_params["jobs_subdir"])
+            jobs_directory = posixpath.join(scratch, normalize_jobs_subdir(self.tapis_params["jobs_subdir"]))
         return TapisIdentity(
             username=user_token.tapis_username, token=user_token.access_token, jobs_directory=jobs_directory
         )
