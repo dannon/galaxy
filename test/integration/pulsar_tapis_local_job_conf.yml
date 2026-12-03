@@ -11,6 +11,8 @@ runners:
     generic_app_version: "0.1"
     pulsar_venv: ${pulsar_venv}
     jobs_directory: ${jobs_directory}
+    # The local client makes no Tapis calls, and the default 30s would stall every test.
+    tapis_status_poll_interval: 1
 
 execution:
   default: pulsar_tapis

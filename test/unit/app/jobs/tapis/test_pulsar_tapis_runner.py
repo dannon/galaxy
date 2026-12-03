@@ -654,7 +654,7 @@ def test_stopped_job_tapis_will_not_cancel_is_finished_once_over(tmp_path):
 
 def test_stopped_job_tapis_will_not_cancel_while_running_stays_watched(tmp_path, caplog):
     tapis = FakeTapisClient(status="RUNNING", cancel_error=TapisApiError(403, "forbidden"))
-    runner = _runner(tapis=tapis)
+    runner, clock = _polling_runner(tapis)
     finished = _finished(runner)
     job_state = _job_state(FakeJobWrapper(tmp_path, state=model.Job.states.STOPPED))
 
@@ -665,6 +665,7 @@ def test_stopped_job_tapis_will_not_cancel_while_running_stays_watched(tmp_path,
 
     # Once Tapis reports the job over, the next poll finishes it.
     tapis.status = "FAILED"
+    clock.now += 30
     assert runner.check_watched_item_state(job_state) is None
     assert finished == [job_state]
 
@@ -1196,3 +1197,99 @@ def test_jobs_directory_uses_the_normalized_jobs_subdir(tmp_path):
     client = runner.get_client_from_wrapper(FakeJobWrapper(tmp_path))
 
     assert client._identity.jobs_directory == f"{SCRATCH}/galaxy/pulsar"
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def _status_calls(tapis):
+    return [call for call in tapis.calls if call[0] == "get_status"]
+
+
+def _polling_runner(tapis, **overrides):
+    runner = _runner(tapis=tapis, **overrides)
+    runner._clock = clock = FakeClock()
+    return runner, clock
+
+
+def test_status_poll_interval_defaults_to_30_seconds():
+    assert _runner().tapis_params["tapis_status_poll_interval"] == 30
+
+
+def test_status_poll_interval_has_a_floor_for_real_tenants():
+    with pytest.raises(ValueError, match="tapis_status_poll_interval"):
+        PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, "tapis_status_poll_interval": "4"})
+
+
+def test_status_poll_skips_tapis_within_the_interval(tmp_path):
+    tapis = FakeTapisClient(status="RUNNING")
+    runner, clock = _polling_runner(tapis)
+    job_state = _job_state(FakeJobWrapper(tmp_path))
+
+    assert runner.check_watched_item_state(job_state) is job_state
+    assert len(_status_calls(tapis)) == 1
+    clock.now += 29
+    assert runner.check_watched_item_state(job_state) is job_state
+    assert len(_status_calls(tapis)) == 1
+
+    clock.now += 1
+    assert runner.check_watched_item_state(job_state) is job_state
+    assert len(_status_calls(tapis)) == 2
+
+
+def test_status_poll_notices_the_end_after_one_interval(tmp_path):
+    tapis = FakeTapisClient(status="RUNNING")
+    runner, clock = _polling_runner(tapis, tapis_status_poll_interval="10")
+    finished = _finished(runner)
+    job_state = _job_state(FakeJobWrapper(tmp_path))
+    runner.check_watched_item_state(job_state)
+
+    tapis.status = "CANCELLED"
+    clock.now += 9
+    assert runner.check_watched_item_state(job_state) is job_state
+    assert finished == []
+    clock.now += 1
+    assert runner.check_watched_item_state(job_state) is None
+    assert finished == [job_state]
+
+
+def test_status_poll_interval_is_per_job(tmp_path):
+    tapis = FakeTapisClient(status="RUNNING")
+    runner, clock = _polling_runner(tapis)
+    first = _job_state(FakeJobWrapper(tmp_path))
+    second_wrapper = FakeJobWrapper(tmp_path)
+    second_wrapper.job_id = GALAXY_JOB_ID + 1
+    second = _job_state(second_wrapper)
+
+    runner.check_watched_item_state(first)
+    clock.now += 20
+    # Polling one job just now doesn't hold back another that's due.
+    runner.check_watched_item_state(second)
+    runner.check_watched_item_state(first)
+    assert len(_status_calls(tapis)) == 2
+    clock.now += 10
+    runner.check_watched_item_state(first)
+    runner.check_watched_item_state(second)
+    assert len(_status_calls(tapis)) == 3
+
+
+def test_status_poll_waits_out_the_interval_after_a_transient_error(tmp_path):
+    tapis = FakeTapisClient(status="RUNNING")
+    runner, clock = _polling_runner(tapis, token_source=FakeTokenSource(TapisTransientError(503, "unavailable")))
+    finished = _finished(runner)
+    job_state = _job_state(FakeJobWrapper(tmp_path))
+
+    assert runner.check_watched_item_state(job_state) is job_state
+    runner._token_source = FakeTokenSource()
+    clock.now += 5
+    assert runner.check_watched_item_state(job_state) is job_state
+    assert _status_calls(tapis) == []
+    clock.now += 25
+    assert runner.check_watched_item_state(job_state) is job_state
+    assert len(_status_calls(tapis)) == 1
+    assert finished == []
