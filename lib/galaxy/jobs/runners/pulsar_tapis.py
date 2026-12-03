@@ -9,6 +9,7 @@ import logging
 import os
 import posixpath
 import tempfile
+import threading
 import time
 from datetime import timedelta
 from typing import (
@@ -111,6 +112,8 @@ TAPIS_PARAM_SPECS: dict[str, dict[str, Any]] = dict(
 )
 # A shared tenant shouldn't see a status call per job more often than this.
 MIN_STATUS_POLL_INTERVAL = 5.0
+# How long to keep retrying a cancel Tapis couldn't be reached for.
+CANCEL_RETRY_WINDOW = 3600.0
 
 # Runner param -> the destination param the client reads; a destination may set its own.
 _CLIENT_DEFAULTS = {
@@ -236,6 +239,10 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         # Galaxy job id -> when polling first failed to get its owner a token, and the message
         # for the user. Monotonic, so a Galaxy restart starts the grace over.
         self._token_errors: dict[int, tuple[float, str]] = {}
+        # Galaxy job id -> (job wrapper, when to try its cancel next, when to give up). stop_job
+        # adds to it from outside the monitor thread.
+        self._pending_cancels: dict[int, tuple[MinimalJobWrapper, float, float]] = {}
+        self._pending_cancels_lock = threading.Lock()
         self._token_source = self._build_token_source()
         # Looks up each user's scratch root when no jobs_directory is configured.
         self.scratch_resolver: ScratchResolver | None = None
@@ -602,19 +609,53 @@ class PulsarTapisJobRunner(PulsarJobRunner):
 
     def stop_job(self, job_wrapper: "MinimalJobWrapper") -> None:
         job = job_wrapper.get_job()
-        external_id = job.job_runner_external_id
-        if not external_id:
+        if not job.job_runner_external_id:
             return
         if job.get_external_output_metadata():
             # The Tapis job is over; Galaxy's metadata step is local and records no PID to stop.
             return
+        if self._cancel_tapis_job(job_wrapper):
+            # A deleted job isn't polled into the STOPPED branch's cancel, so nothing else
+            # would ask again, and the Tapis job would run out its allocation.
+            now = self._clock()
+            retry_at = now + self.tapis_params["tapis_status_poll_interval"]
+            with self._pending_cancels_lock:
+                self._pending_cancels.setdefault(job.id, (job_wrapper, retry_at, now + CANCEL_RETRY_WINDOW))
+
+    def _cancel_tapis_job(self, job_wrapper: "MinimalJobWrapper") -> bool:
+        """Ask Tapis to cancel the job; True when Tapis or a token was unavailable and it's worth retrying."""
+        job = job_wrapper.get_job()
+        external_id = job.job_runner_external_id
         try:
             client = self.get_client(
                 job.destination_params or {}, job.id, external_id=external_id, identity=self._tapis_identity(job)
             )
             client.kill()
-        except (PulsarClientTransportError, TapisTransientError):
-            log.exception("(%s) Could not reach Tapis to cancel job %s", job.id, external_id)
+        except (PulsarClientTransportError, TapisTransientError, TapisTokenError) as exc:
+            log.error("(%s) Could not cancel Tapis job %s, will retry: %s", job.id, external_id, exc)
+            return True
         except Exception:
             # fail_job stops a job before failing it, and that is often one Tapis already ended.
             log.warning("(%s) Could not cancel Tapis job %s", job.id, external_id, exc_info=True)
+        return False
+
+    def check_watched_items(self) -> None:
+        self._retry_pending_cancels()
+        super().check_watched_items()
+
+    def _retry_pending_cancels(self) -> None:
+        now = self._clock()
+        with self._pending_cancels_lock:
+            due = [(job_id, entry) for job_id, entry in self._pending_cancels.items() if entry[1] <= now]
+        for job_id, (job_wrapper, _, give_up_at) in due:
+            if now >= give_up_at:
+                log.error("(%s) Still could not cancel the Tapis job, giving up", job_id)
+                retry = False
+            else:
+                retry = self._cancel_tapis_job(job_wrapper)
+            with self._pending_cancels_lock:
+                if retry:
+                    retry_at = now + self.tapis_params["tapis_status_poll_interval"]
+                    self._pending_cancels[job_id] = (job_wrapper, retry_at, give_up_at)
+                else:
+                    self._pending_cancels.pop(job_id, None)

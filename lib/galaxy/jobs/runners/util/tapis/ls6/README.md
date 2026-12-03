@@ -144,7 +144,8 @@ Interactive tools aren't supported on this runner. Galaxy stops them with
 `stop_without_failing`, and a job stopped that way collects no outputs.
 
 A stopped job's Tapis job is cancelled at its next status check, so the cancel
-can lag by up to one `tapis_status_poll_interval`.
+can lag by up to one `tapis_status_poll_interval`. A cancel that can't reach
+Tapis, or finds no usable token, is retried once an interval for an hour.
 
 The runner stores `outputs_to_working_directory: false` in each job's
 destination params. Galaxy merges a job's earlier destination params into its
