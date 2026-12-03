@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import traceback
+from typing import Any
 
 import pytest
 import requests
@@ -464,7 +465,7 @@ def test_files_download_to_retries_transient(tmp_path):
         FakeResponse(200, chunks=[b"x", requests.exceptions.ConnectionError("reset")]),
         FakeResponse(200, chunks=[b"he", b"llo"]),
     ]
-    sleeps = []
+    sleeps: list[float] = []
     client, session = make_client(handler=lambda m, u, k: responses.pop(0))
 
     client.files_download_to("s", "p", target, token=TOKEN, sleep=sleeps.append)
@@ -551,7 +552,7 @@ def test_transient_errors_classified(error):
 def test_files_upload_from_body_has_length_and_reads_in_pieces(tmp_path):
     source = tmp_path / "big.dat"
     source.write_bytes(b"0123456789" * 50)
-    seen = {}
+    seen: dict[str, Any] = {}
 
     def handler(method, url, kwargs):
         body = kwargs["data"]

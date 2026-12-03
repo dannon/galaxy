@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from galaxy.jobs.runners.util.tapis import (
     pulsar_full_status,
@@ -125,7 +126,7 @@ def test_status_writer_atomic_and_tagged(tmp_path):
     (control / pulsar_remote.APP_CONFIG_FILE).write_text(
         json.dumps(pulsar_remote.render_app_config(str(tmp_path / "jobs"), str(job_dir)))
     )
-    launch = {
+    launch: dict[str, Any] = {
         "job_id": "7",
         "command_line": "echo hi > ../outputs/out.txt",
         "setup_params": {"use_metadata": False},
