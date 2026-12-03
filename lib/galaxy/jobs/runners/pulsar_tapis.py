@@ -43,6 +43,7 @@ from galaxy.jobs.runners.util.tapis.systems import (
     PerUserSystemError,
     require_per_user_system,
 )
+from galaxy.jobs.runners.util.tapis.testing import FakeTokenSource
 from galaxy.jobs.runners.util.tapis.tokens import (
     load_token_map,
     OIDCTokenSource,
@@ -52,7 +53,6 @@ from galaxy.jobs.runners.util.tapis.tokens import (
     TapisTokenSource,
     UserTapisToken,
 )
-from galaxy.jobs.runners.util.tapis.testing import FakeTokenSource
 from galaxy.tool_util.deps.container_classes import (
     Container,
     HasDockerLikeVolumes,
