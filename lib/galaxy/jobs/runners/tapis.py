@@ -78,6 +78,10 @@ from galaxy.jobs.runners.util.tapis.states import (
     TapisJobStatus,
     TerminalRoute,
 )
+from galaxy.jobs.runners.util.tapis.systems import (
+    PerUserSystemError,
+    require_per_user_system,
+)
 from galaxy.jobs.runners.util.tapis.tokens import (
     _expiry_from_claims,
     load_token_map,
@@ -442,18 +446,6 @@ def plan_watch_action(payload: dict[str, Any] | None, *, already_running: bool) 
 # ---------------------------------------------------------------------------
 
 
-API_USER_ID = "${apiUserId}"
-
-
-class PerUserSystemError(RuntimeError):
-    """A system the job would use does not run as the submitting user.
-
-    Per-user separation rests on the execution and staging systems resolving
-    ``effectiveUserId`` to the caller. A static value runs every user's job as
-    one host account, so the runner refuses to submit rather than assume.
-    """
-
-
 class ReconcileUnavailable(RuntimeError):
     """We could not determine whether a prior submission for this job exists.
 
@@ -648,27 +640,7 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
         for system_id in (self.exec_system_id, self.staging_system_id):
             if not system_id or system_id in self._per_user_systems:
                 continue
-            try:
-                system = self.client.get_system(system_id, token=user_token.access_token)
-            except Exception as exc:
-                raise PerUserSystemError(
-                    f"could not confirm Tapis system {system_id!r} runs jobs as the submitting user: {exc}"
-                ) from exc
-            effective_user = system.get("effectiveUserId")
-            # Tapis resolves ${apiUserId} to the caller even with
-            # resolveEffectiveUser=false, so the flag is the reliable signal; a
-            # select= read returns it as a string. The raw value is the fallback
-            # for a server that doesn't send the flag.
-            dynamic = system.get("isDynamicEffectiveUser")
-            if dynamic is None:
-                per_user = effective_user == API_USER_ID
-            else:
-                per_user = dynamic is True or dynamic == "true"
-            if not per_user:
-                raise PerUserSystemError(
-                    f"Tapis system {system_id!r} is not per-user (effectiveUserId {effective_user!r}, "
-                    f"isDynamicEffectiveUser {dynamic!r}); jobs would not run as the submitting user"
-                )
+            require_per_user_system(self.client, system_id, user_token.access_token)
             self._per_user_systems.add(system_id)
 
     def _service_token_obj(self) -> ServiceTapisToken:
