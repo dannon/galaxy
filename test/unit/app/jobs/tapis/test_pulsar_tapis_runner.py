@@ -31,11 +31,11 @@ from galaxy.jobs.runners.util.tapis.client import (
     TapisTransientError,
 )
 from galaxy.jobs.runners.util.tapis.local_client import LocalTapisClient
-from galaxy.jobs.runners.util.tapis.scratch import ScratchRootResolver
 from galaxy.jobs.runners.util.tapis.pulsar_client import (
     TapisPulsarClientManager,
     TapisPulsarJobClient,
 )
+from galaxy.jobs.runners.util.tapis.scratch import ScratchRootResolver
 from galaxy.jobs.runners.util.tapis.tokens import (
     StaticMapTokenSource,
     TapisTokenError,
