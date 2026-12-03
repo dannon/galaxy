@@ -858,8 +858,6 @@ def _container(volumes=None, container_id="docker://busybox:1.36", tool_data_pat
         (_container("tool-data:ro"), ["tool-data"]),
         # Not another job's directory either.
         (_container(f"{JOBS_DIRECTORY}/8/outputs:ro"), [f"{JOBS_DIRECTORY}/8/outputs"]),
-        (_container(README_VOLUMES, container_id="/srv/galaxy/images/busybox.sif"), ["/srv/galaxy/images/busybox.sif"]),
-        (_container(README_VOLUMES, container_id="/cvmfs/singularity.galaxyproject.org/b/busybox:1.36"), []),
         (
             _container(
                 "/work/02231/shared/refs/hg38:ro,/work/02231/other:ro",
@@ -874,7 +872,22 @@ def _container(volumes=None, container_id="docker://busybox:1.36", tool_data_pat
     ],
 )
 def test_bind_guard(container, unreachable):
-    assert pulsar_tapis_runner.unreachable_container_paths(container, JOB_DIRECTORY) == unreachable
+    assert pulsar_tapis_runner.unreachable_container_binds(container, JOB_DIRECTORY) == unreachable
+
+
+@pytest.mark.parametrize(
+    "container_id,unreachable",
+    [
+        ("/srv/galaxy/images/busybox.sif", "/srv/galaxy/images/busybox.sif"),
+        ("/cvmfs/singularity.galaxyproject.org/b/busybox:1.36", None),
+        ("/cvmfs/../srv/busybox.sif", "/srv/busybox.sif"),
+        # Pulled on the execution system, not read from a path.
+        ("docker://quay.io/biocontainers/busybox:1.36", None),
+    ],
+)
+def test_bind_guard_image(container_id, unreachable):
+    container = _container(README_VOLUMES, container_id=container_id)
+    assert pulsar_tapis_runner.unreachable_container_image(container, JOB_DIRECTORY) == unreachable
 
 
 def test_bind_guard_fails_the_job_readably(tmp_path, monkeypatch):
@@ -897,19 +910,36 @@ def test_bind_guard_fails_the_job_readably(tmp_path, monkeypatch):
 
     container.destination_info["singularity_volumes"] = README_VOLUMES
     assert runner._find_container(job_wrapper, compute_job_directory=JOB_DIRECTORY) is container
+
+    container.container_id = "/srv/galaxy/images/busybox.sif"
+    with pytest.raises(ContainerRequiredException) as exc_info:
+        runner._find_container(job_wrapper, compute_job_directory=JOB_DIRECTORY)
+    assert str(exc_info.value) == (
+        "the container image path doesn't exist on the execution system: /srv/galaxy/images/busybox.sif"
+    )
+
     monkeypatch.setattr(BaseJobRunner, "_find_container", lambda self, job_wrapper, **kwds: None)
     assert runner._find_container(job_wrapper, compute_job_directory=JOB_DIRECTORY) is None
+
+
+def test_bind_guard_leaves_remote_container_handling_to_launch(tmp_path, monkeypatch):
+    container = _container(tool_data_path="/srv/galaxy/tool-data")
+    monkeypatch.setattr(BaseJobRunner, "_find_container", lambda self, job_wrapper, **kwds: container)
+    job_wrapper = FakeJobWrapper(tmp_path, {"remote_container_handling": "true"})
+    # launch() refuses container_info with its own message, which names the setting to change.
+    assert _runner()._find_container(job_wrapper) is container
 
 
 def test_bind_guard_checks_the_image_path_the_far_side_gets():
     container = _container(README_VOLUMES, container_id="/srv/galaxy/images/busybox.sif")
     rewrites = {"/srv/galaxy/images/busybox.sif": "/cvmfs/singularity.galaxyproject.org/b/busybox:1.36"}
     compute_environment: Any = SimpleNamespace(container_path_rewrite=rewrites.get)
-    assert pulsar_tapis_runner.unreachable_container_paths(container, JOB_DIRECTORY, compute_environment) == []
+    assert pulsar_tapis_runner.unreachable_container_image(container, JOB_DIRECTORY, compute_environment) is None
     compute_environment.container_path_rewrite = lambda path: None
-    assert pulsar_tapis_runner.unreachable_container_paths(container, JOB_DIRECTORY, compute_environment) == [
-        "/srv/galaxy/images/busybox.sif"
-    ]
+    assert (
+        pulsar_tapis_runner.unreachable_container_image(container, JOB_DIRECTORY, compute_environment)
+        == "/srv/galaxy/images/busybox.sif"
+    )
 
 
 CONTROL_DIRECTORY = f"{JOB_DIRECTORY}/_tapis"
