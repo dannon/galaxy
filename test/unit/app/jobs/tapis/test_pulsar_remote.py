@@ -188,3 +188,30 @@ def test_wrapper_fails_when_submit_missing(tmp_path):
     (tmp_path / "venv" / "bin" / "pulsar-submit").unlink()
     assert _run_wrapper(wrapper).returncode == 1
     assert (control / pulsar_remote.WRAPPER_ERROR_FILE).exists()
+
+
+def _run_wrapper_with_module(wrapper: Path, module_body: str) -> subprocess.CompletedProcess:
+    env = dict(os.environ, SCRATCH=str(wrapper.parent))
+    return subprocess.run(
+        ["bash", "-c", f"module() {{ {module_body}; }}; export -f module; bash {wrapper}"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_wrapper_tolerates_module_reading_unset_variables(tmp_path):
+    # TACC's apptainer module sources bash completion that reads unset variables.
+    control, wrapper = _make_job(tmp_path, submit_body="exit 0\n", status_body=WRITE_COMPLETE)
+    result = _run_wrapper_with_module(wrapper, ': "$SOME_UNSET_VAR_XYZ"')
+    assert result.returncode == 0, result.stderr
+    assert (control / "submit.log").exists()
+
+
+def test_wrapper_early_exit_leaves_a_reason(tmp_path):
+    control, wrapper = _make_job(tmp_path, submit_body="exit 0\n", status_body=WRITE_COMPLETE)
+    result = _run_wrapper_with_module(wrapper, "exit 7")
+    assert result.returncode != 0
+    error = (control / pulsar_remote.WRAPPER_ERROR_FILE).read_text()
+    assert "exited early" in error
+    assert "7" in error
