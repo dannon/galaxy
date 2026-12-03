@@ -28,8 +28,8 @@ JOBS_DIRECTORY = "/scratch/07/alice/galaxy/pulsar"
 JOB_ID = "42"
 JOB_DIR = f"{JOBS_DIRECTORY}/{JOB_ID}"
 CONTROL_DIR = f"{JOB_DIR}/_tapis"
-SYSTEM = "dbaker-ls6"
-VENV = "/work/02231/dbaker/ls6/galaxy-pulsar/venv-0.16.2"
+SYSTEM = "galaxy-ls6"
+VENV = "/work/01234/alice/ls6/galaxy-pulsar/venv-0.16.2"
 TAPIS_UUID = "0b1e5d6c-1111-2222-3333-444455556666-007"
 
 
@@ -74,13 +74,13 @@ class RecordingTapisClient:
 def _params(**extra):
     params = {
         "exec_system_id": SYSTEM,
-        "app_id": "dbaker-galaxy-runner-test",
+        "app_id": "galaxy-pulsar-runner",
         "app_version": "0.1",
         "pulsar_venv": VENV,
         "default_file_action": "transfer",
         "tapis_job_params": {
             "execSystemLogicalQueue": "development",
-            "schedulerOptions": ["-A BIR26001"],
+            "schedulerOptions": ["-A ABC12345"],
             "maxMinutes": "30",
             "nodeCount": 1,
             "coresPerNode": 4,
@@ -212,7 +212,7 @@ def test_launch_request_shape():
     request = tapis.submits[0]
     assert validate_submit_request(request) == []
     wrapper = f"{CONTROL_DIR}/{pulsar_remote.WRAPPER_FILE}"
-    assert request["appId"] == "dbaker-galaxy-runner-test"
+    assert request["appId"] == "galaxy-pulsar-runner"
     assert request["appVersion"] == "0.1"
     # The generic app defaults to FORK, which would run the job on the login node.
     assert request["jobType"] == "BATCH"
@@ -226,7 +226,7 @@ def test_launch_request_shape():
     assert request["archiveOnAppError"] is True
     assert "archiveFilter" not in request["parameterSet"]
     assert request["parameterSet"]["appArgs"] == [{"name": "wrapperPath", "arg": wrapper}]
-    assert request["parameterSet"]["schedulerOptions"] == [{"name": "opt0", "arg": "-A BIR26001"}]
+    assert request["parameterSet"]["schedulerOptions"] == [{"name": "opt0", "arg": "-A ABC12345"}]
     assert request["execSystemLogicalQueue"] == "development"
     assert request["maxMinutes"] == 30
     assert request["nodeCount"] == 1

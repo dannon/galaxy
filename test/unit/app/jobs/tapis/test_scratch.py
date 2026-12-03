@@ -41,7 +41,7 @@ class FakeClient:
         return {"execSystemExecDir": f"{self.scratch}{PROBE_SUFFIX}", "uuid": "probe-1"}
 
 
-def _resolver(client, tmp_path, tenant="cfde", system="dbaker-ls6"):
+def _resolver(client, tmp_path, tenant="cfde", system="galaxy-ls6"):
     return ScratchRootResolver(
         client,
         tenant=tenant,
@@ -66,7 +66,7 @@ def test_resolve_caches(tmp_path):
     request = client.requests[0]
     assert request["appId"] == "app"
     assert request["appVersion"] == "0.1"
-    assert request["execSystemId"] == "dbaker-ls6"
+    assert request["execSystemId"] == "galaxy-ls6"
     # An instant /bin/true on the login node, not a Slurm job.
     assert request["jobType"] == "FORK"
     probe_dir = f"HOST_EVAL($SCRATCH){PROBE_SUFFIX}"
