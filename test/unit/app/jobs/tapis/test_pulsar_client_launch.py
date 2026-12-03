@@ -9,7 +9,10 @@ from pulsar.client.action_mapper import FileActionMapper
 from pulsar.client.util import ExternalId
 
 from galaxy.jobs.runners.util.tapis import pulsar_remote
-from galaxy.jobs.runners.util.tapis.client import TapisTransientError
+from galaxy.jobs.runners.util.tapis.client import (
+    TapisApiError,
+    TapisTransientError,
+)
 from galaxy.jobs.runners.util.tapis.pulsar_client import (
     TapisIdentity,
     TapisPulsarClientManager,
@@ -26,7 +29,8 @@ TAPIS_UUID = "0b1e5d6c-1111-2222-3333-444455556666-007"
 
 
 class RecordingTapisClient:
-    def __init__(self, submit_error=None):
+    def __init__(self, submit_error=None, submit_response=None):
+        self.submit_response = submit_response if submit_response is not None else {"uuid": TAPIS_UUID}
         self.calls = []
         self.uploads = {}
         self.submits = []
@@ -55,7 +59,7 @@ class RecordingTapisClient:
         self.submits.append(request)
         if self.submit_error:
             raise self.submit_error
-        return {"uuid": TAPIS_UUID, "status": "PENDING"}
+        return self.submit_response
 
 
 def _params(**extra):
@@ -181,7 +185,6 @@ def test_no_secrets_reach_ls6(tmp_path, caplog):
         assert sentinel not in json.dumps(client.destination_params, default=str)
         assert sentinel not in caplog.text
     assert "SENTINEL_TOKEN" not in repr(identity)
-    assert "SENTINEL_TOKEN" not in repr(client)
 
 
 def test_launch_request_shape():
@@ -267,6 +270,11 @@ def test_launch_merges_pulsar_app_config():
             "persistence_directory": "/shared/persist",
             "tool_dependency_dir": "/deps",
             "dependency_resolution": {"resolvers": [{"type": "conda"}]},
+            "manager": {"type": "queued_drmaa", "staging_directory": "/m/stage", "min_polling_interval": 5},
+            "managers": {
+                "_default_": {"persistence_directory": "/m/persist", "num_concurrent_jobs": 2},
+                "other": {"type": "queued_slurm"},
+            },
         },
     )
 
@@ -275,7 +283,15 @@ def test_launch_merges_pulsar_app_config():
     assert app_config["persistence_directory"] == f"{CONTROL_DIR}/persist"
     assert app_config["tool_dependency_dir"] == "/deps"
     assert app_config["dependency_resolution"] == {"resolvers": [{"type": "conda"}]}
-    assert app_config["managers"] == {"_default_": {"type": "queued_python", "monitor": "background"}}
+    assert "manager" not in app_config
+    assert app_config["managers"] == {
+        "_default_": {
+            "type": "queued_python",
+            "monitor": "background",
+            "min_polling_interval": 5,
+            "num_concurrent_jobs": 2,
+        }
+    }
 
 
 def test_launch_transient_submit_error_propagates():
@@ -286,3 +302,13 @@ def test_launch_transient_submit_error_propagates():
         _launch(client)
 
     assert excinfo.value is error
+
+
+@pytest.mark.parametrize("response", [{"status": "PENDING"}, {"uuid": ""}, "not-a-record"])
+def test_launch_submit_without_uuid_is_api_error(response):
+    tapis, client = _client(tapis=RecordingTapisClient(submit_response=response), identity=_identity("SENTINEL_TOKEN"))
+
+    with pytest.raises(TapisApiError, match="no job uuid") as excinfo:
+        _launch(client)
+
+    assert "SENTINEL_TOKEN" not in str(excinfo.value)

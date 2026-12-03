@@ -26,20 +26,18 @@ from galaxy.jobs.runners import (
 )
 from galaxy.jobs.runners.tapis import (
     _job_name,
-    _normalize_scheduler_options,
     _posix_join,
     build_remote_layout,
     find_unmapped_local_paths,
     PerUserSystemError,
     plan_watch_action,
-    remote_tmp_dir_creation_statement,
     ReconcileUnavailable,
+    remote_tmp_dir_creation_statement,
     render_tapis_request,
     rewrite_command_paths,
     TapisJobRunner,
     token_error_message,
     WatchAction,
-    WRAPPER_APP_ARG_NAME,
 )
 from galaxy.jobs.runners.util.tapis.manifest import (
     ExpectedOutputKind,
@@ -48,6 +46,10 @@ from galaxy.jobs.runners.util.tapis.manifest import (
     StagedFile,
     StagedFileRole,
     TapisJobManifest,
+)
+from galaxy.jobs.runners.util.tapis.request_params import (
+    normalize_scheduler_options,
+    WRAPPER_APP_ARG_NAME,
 )
 from galaxy.jobs.runners.util.tapis.tokens import (
     TapisTokenError,
@@ -334,13 +336,13 @@ def test_relative_job_root_template_is_rejected():
 
 
 def test_normalize_scheduler_options_forms():
-    assert _normalize_scheduler_options(None) is None
-    assert _normalize_scheduler_options("") is None
-    assert _normalize_scheduler_options("--partition=normal, --account=ABC") == [
+    assert normalize_scheduler_options(None) is None
+    assert normalize_scheduler_options("") is None
+    assert normalize_scheduler_options("--partition=normal, --account=ABC") == [
         {"name": "opt0", "arg": "--partition=normal"},
         {"name": "opt1", "arg": "--account=ABC"},
     ]
-    assert _normalize_scheduler_options(["-A xyz"]) == [{"name": "opt0", "arg": "-A xyz"}]
+    assert normalize_scheduler_options(["-A xyz"]) == [{"name": "opt0", "arg": "-A xyz"}]
 
 
 def test_job_name_sanitized_and_bounded():

@@ -64,6 +64,11 @@ from galaxy.jobs.runners.util.tapis.outputs import (
     MissingExitCodeError,
     OutputReconstructor,
 )
+from galaxy.jobs.runners.util.tapis.request_params import (
+    int_or_none,
+    normalize_scheduler_options,
+    WRAPPER_APP_ARG_NAME,
+)
 from galaxy.jobs.runners.util.tapis.staging import (
     Stager,
 )
@@ -94,12 +99,6 @@ log = logging.getLogger(__name__)
 
 RUNNER_NAME = "TapisJobRunner"
 REQUEST_FILENAME = "tapis_request.json"
-
-# Must match the appArgs entry name in app/app-definition.json. Tapis matches a
-# request appArg to the app definition BY NAME; a mismatch means the app's own
-# REQUIRED arg (carrying its placeholder value) is appended instead and the
-# launcher execs the wrong path.
-WRAPPER_APP_ARG_NAME = "wrapperPath"
 
 # Tapis job types. BATCH submits to the execution system's batch scheduler (Slurm
 # on LS6) -- Tapis SSHes to the login node as the *end user* and submits there,
@@ -290,23 +289,6 @@ def remote_tmp_dir_creation_statement(configured: Any, remote_tmp_dir: str) -> s
     except ValueError:
         return configured
     return f"$(mkdir -p '{remote_tmp_dir}'; echo '{remote_tmp_dir}')"
-
-
-def _normalize_scheduler_options(value: Any) -> list[Any] | None:
-    """Accept a list of directives or a comma/newline separated string.
-
-    Each becomes a Tapis ``schedulerOptions`` entry ``{name, arg}`` whose ``arg``
-    is the raw scheduler directive (e.g. ``--partition=normal``).
-    """
-    if not value:
-        return None
-    if isinstance(value, str):
-        items = [v.strip() for v in re.split(r"[\n,]", value) if v.strip()]
-    else:
-        items = [str(v).strip() for v in value if str(v).strip()]
-    if not items:
-        return None
-    return [{"name": f"opt{i}", "arg": item} for i, item in enumerate(items)]
 
 
 def render_tapis_request(
@@ -928,12 +910,12 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
                 job_name=_job_name(id_tag, attempt),
                 tags=[f"galaxy-job:{job.id}", f"galaxy-attempt:{attempt}"],
                 log_config={"stdoutFilename": f"galaxy_{id_tag}.o", "stderrFilename": f"galaxy_{id_tag}.e"},
-                scheduler_options=_normalize_scheduler_options(dparams.get("schedulerOptions")),
+                scheduler_options=normalize_scheduler_options(dparams.get("schedulerOptions")),
                 resources={
-                    "nodeCount": _int_or_none(dparams.get("nodeCount")),
-                    "coresPerNode": _int_or_none(dparams.get("coresPerNode")),
-                    "memoryMB": _int_or_none(dparams.get("memoryMB")),
-                    "maxMinutes": _int_or_none(dparams.get("maxMinutes")),
+                    "nodeCount": int_or_none(dparams.get("nodeCount")),
+                    "coresPerNode": int_or_none(dparams.get("coresPerNode")),
+                    "memoryMB": int_or_none(dparams.get("memoryMB")),
+                    "maxMinutes": int_or_none(dparams.get("maxMinutes")),
                     "execSystemLogicalQueue": dparams.get("execSystemLogicalQueue"),
                 },
             )
@@ -1539,15 +1521,6 @@ class _ProxyTrans:
         self.app = app
         self.sa_session = sa_session
         self.user = user
-
-
-def _int_or_none(value: Any) -> int | None:
-    if value is None or value == "":
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _within(path: str, directory: str) -> bool:
