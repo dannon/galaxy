@@ -222,9 +222,14 @@ class Stager:
         """
         token = user_token.access_token
         made_dirs: set[tuple[str, str]] = set()
+        upload_datasets = not manifest.dataset_store_system_id
         for sf in manifest.staged_files:
-            if sf.role not in CONTROL_ROLES:
+            if sf.role not in CONTROL_ROLES and not (upload_datasets and sf.role in DATASET_ROLES):
                 continue
+            if os.path.isdir(sf.local_path):
+                raise ValueError(
+                    f"cannot upload directory {sf.local_path!r}; directory inputs need a Tapis dataset store"
+                )
             system_id, path = parse_tapis_url(sf.tapis_source_url)
             parent = posixpath.dirname(path)
             if parent and (system_id, parent) not in made_dirs:
