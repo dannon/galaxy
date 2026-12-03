@@ -1,0 +1,256 @@
+"""Galaxy's real queue, poll and finish path through the Pulsar-over-Tapis runner, with no network.
+
+The runner talks to ``LocalTapisClient``, which maps Tapis paths straight onto the
+local filesystem and runs the far-side wrapper with bash, so everything the wrapper,
+``pulsar-submit`` and the status writer do happens for real.
+"""
+
+import os
+import string
+import sys
+import tempfile
+import time
+
+from galaxy import model
+from galaxy.jobs.runners.pulsar_tapis import PulsarTapisJobRunner
+from galaxy.jobs.runners.util.tapis.local_client import LocalTapisClient
+from galaxy.jobs.runners.util.tapis.testing import FAKE_ACCESS_TOKEN
+from galaxy_test.base.populators import DatasetPopulator
+from galaxy_test.driver import integration_util
+
+SCRIPT_DIRECTORY = os.path.abspath(os.path.dirname(__file__))
+JOB_CONFIG_TEMPLATE = os.path.join(SCRIPT_DIRECTORY, "pulsar_tapis_local_job_conf.yml")
+JOB_CONFIG_SUFFIX = "_pulsar_tapis_local_job_conf.yml"
+BAD_VENV = "/nonexistent/galaxy-pulsar-venv"
+RUNNER_ID = "pulsar_tapis"
+
+
+def _render_job_config(jobs_directory: str) -> str:
+    with open(JOB_CONFIG_TEMPLATE) as template_file:
+        template = string.Template(template_file.read())
+    rendered = template.substitute(jobs_directory=jobs_directory, pulsar_venv=sys.prefix, bad_venv=BAD_VENV)
+    with tempfile.NamedTemporaryFile(suffix=JOB_CONFIG_SUFFIX, mode="w", delete=False) as job_conf:
+        job_conf.write(rendered)
+    return job_conf.name
+
+
+class PulsarTapisLocalTestCase(integration_util.IntegrationTestCase):
+    framework_tool_and_types = True
+    dataset_populator: DatasetPopulator
+    jobs_directory: str
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.dataset_populator = DatasetPopulator(self.galaxy_interactor)
+
+    @classmethod
+    def handle_galaxy_config_kwds(cls, config):
+        super().handle_galaxy_config_kwds(config)
+        # Job ids restart with every fresh database, so each Galaxy gets its own jobs directory;
+        # a restart passes the saved config back in, and a recovered job must find the one it ran in.
+        if not str(config.get("job_config_file", "")).endswith(JOB_CONFIG_SUFFIX):
+            cls.jobs_directory = os.path.realpath(tempfile.mkdtemp(prefix="pulsar_tapis_local_"))
+            config["job_config_file"] = _render_job_config(cls.jobs_directory)
+        config["enable_celery_tasks"] = False
+        config["metadata_strategy"] = "directory"
+        config["retry_metadata_internally"] = False
+        config["cleanup_job"] = "never"
+
+    def _runner(self) -> PulsarTapisJobRunner:
+        dispatcher = self._app.job_manager.job_handler.dispatcher
+        assert dispatcher is not None
+        runner = dispatcher.job_runners[RUNNER_ID]
+        assert isinstance(runner, PulsarTapisJobRunner)
+        return runner
+
+    def _tapis(self) -> LocalTapisClient:
+        tapis = self._runner().client_manager.tapis_client
+        assert isinstance(tapis, LocalTapisClient)
+        return tapis
+
+    def _job(self, job_id: str) -> dict:
+        response = self.dataset_populator._get(f"jobs/{job_id}", {"full": True}, admin=True)
+        response.raise_for_status()
+        return response.json()
+
+    def _tapis_status(self, uuid: str) -> str:
+        return self._tapis().get_status(uuid, token=FAKE_ACCESS_TOKEN)["status"]
+
+    def _wait_for_tapis_status(self, uuid: str, status: str, timeout: float = 60) -> None:
+        deadline = time.time() + timeout
+        while self._tapis_status(uuid) != status:
+            assert time.time() < deadline, f"Tapis job {uuid} never reached {status}"
+            time.sleep(0.5)
+
+    def _start_sleeping_job(self, history_id: str, sleep_time: int = 60) -> tuple[str, str, dict]:
+        """A running job, as Galaxy and Tapis both see it: (Galaxy job id, Tapis uuid, run response)."""
+        dataset = self.dataset_populator.new_dataset(history_id, content="sleepy\n", wait=True)
+        response = self.dataset_populator.run_tool(
+            "cat_data_and_sleep",
+            {"input1": {"src": "hda", "id": dataset["id"]}, "sleep_time": sleep_time},
+            history_id,
+        )
+        job_id = response["jobs"][0]["id"]
+        state = self.dataset_populator.wait_for_job(job_id, ok_states=["running"])
+        assert state == "running", self._job(job_id)
+        uuid = self._job(job_id)["external_id"]
+        assert uuid
+        self._wait_for_tapis_status(uuid, "RUNNING")
+        return job_id, uuid, response
+
+    def _assert_runner_still_works(self, history_id: str) -> None:
+        # The history already holds the earlier job's failed output, so wait on jobs, not the history.
+        dataset = self.dataset_populator.new_dataset(history_id, content="still alive\n")
+        response = self.dataset_populator.run_tool("cat1", {"input1": {"src": "hda", "id": dataset["id"]}}, history_id)
+        self.dataset_populator.wait_for_job(response["jobs"][0]["id"], assert_ok=True)
+        content = self.dataset_populator.get_history_dataset_content(
+            history_id, dataset=response["outputs"][0], wait=False
+        )
+        assert content == "still alive\n"
+
+
+class TestPulsarTapisLocalIntegration(PulsarTapisLocalTestCase):
+    def test_empty_output(self):
+        with self.dataset_populator.test_history() as history_id:
+            response = self.dataset_populator.run_tool("empty_output", {}, history_id)
+            self.dataset_populator.wait_for_job(response["jobs"][0]["id"], assert_ok=True)
+            content = self.dataset_populator.get_history_dataset_content(history_id, dataset=response["outputs"][0])
+            assert content == ""
+
+    def test_exit_code_from_file(self):
+        with self.dataset_populator.test_history() as history_id:
+            # Not a number: sh complains on stderr and exits non-zero.
+            dataset = self.dataset_populator.new_dataset(history_id, content="not_a_number", wait=True)
+            response = self.dataset_populator.run_tool(
+                "exit_code_from_file", {"input": {"src": "hda", "id": dataset["id"]}}, history_id
+            )
+            job_id = response["jobs"][0]["id"]
+            assert self.dataset_populator.wait_for_job(job_id) == "error"
+            job = self._job(job_id)
+            assert job["exit_code"] not in (None, 0)
+            assert "not_a_number" in job["tool_stderr"]
+
+    def test_far_side_failure_modes(self):
+        # The "cat" tool is mapped to a destination whose Pulsar venv doesn't exist.
+        with self.dataset_populator.test_history() as history_id:
+            dataset = self.dataset_populator.new_dataset(history_id, content="abc\n", wait=True)
+            response = self.dataset_populator.run_tool(
+                "cat", {"input1": {"src": "hda", "id": dataset["id"]}}, history_id
+            )
+            job_id = response["jobs"][0]["id"]
+            assert self.dataset_populator.wait_for_job(job_id) == "error"
+            job = self._job(job_id)
+            assert self._tapis_status(job["external_id"]) == "FAILED"
+            output = self.dataset_populator.get_history_dataset_details(
+                history_id, dataset=response["outputs"][0], assert_ok=False
+            )
+            assert output["state"] == "error"
+            assert "Tapis job FAILED without a Pulsar status file" in output["misc_info"]
+            # The wrapper's own output, naming the missing venv, reaches the user.
+            assert f"{BAD_VENV}/bin/pulsar-submit" in job["stderr"]
+
+    def test_concurrent_jobs(self):
+        with self.dataset_populator.test_history() as history_id:
+            first = self.dataset_populator.new_dataset(history_id, content="first\n", wait=True)
+            second = self.dataset_populator.new_dataset(history_id, content="second\n", wait=True)
+            responses = [
+                self.dataset_populator.run_tool("cat1", {"input1": {"src": "hda", "id": dataset["id"]}}, history_id)
+                for dataset in (first, second)
+            ]
+            job_ids = [response["jobs"][0]["id"] for response in responses]
+            for job_id in job_ids:
+                self.dataset_populator.wait_for_job(job_id, assert_ok=True)
+            contents = [
+                self.dataset_populator.get_history_dataset_content(history_id, dataset=response["outputs"][0])
+                for response in responses
+            ]
+            assert contents == ["first\n", "second\n"]
+            uuids = {self._job(job_id)["external_id"] for job_id in job_ids}
+            assert len(uuids) == 2
+            job_directories = {
+                os.path.join(self.jobs_directory, str(self._app.security.decode_id(job_id))) for job_id in job_ids
+            }
+            assert len(job_directories) == 2
+            assert all(os.path.isdir(os.path.join(directory, "_tapis")) for directory in job_directories)
+
+    def test_kill_running_job(self):
+        with self.dataset_populator.test_history() as history_id:
+            job_id, uuid, _ = self._start_sleeping_job(history_id)
+            self.dataset_populator.cancel_job(job_id).raise_for_status()
+            assert self.dataset_populator.wait_for_job(job_id) == "deleted"
+            self._wait_for_tapis_status(uuid, "CANCELLED")
+            self._assert_runner_still_works(history_id)
+
+    def test_stopped_job_is_cancelled_by_the_poll(self):
+        with self.dataset_populator.test_history() as history_id:
+            job_id, uuid, response = self._start_sleeping_job(history_id)
+            # Straight to STOPPED, skipping the handler's stop_job, so the poll's own cancel runs.
+            sa_session = self._app.model.session
+            job = sa_session.get(model.Job, self._app.security.decode_id(job_id))
+            assert job is not None
+            job.set_state(model.Job.states.STOPPED)
+            sa_session.commit()
+            self._wait_for_tapis_status(uuid, "CANCELLED")
+            # Unlike embedded Pulsar, which ends a stopped job ok with what it produced: the
+            # killed wrapper left no Pulsar verdict or output listing, so the job fails with the reason.
+            assert self.dataset_populator.wait_for_job(job_id) == "error", self._job(job_id)
+            output = self.dataset_populator.get_history_dataset_details(
+                history_id, dataset=response["outputs"][0], assert_ok=False
+            )
+            assert "Tapis job CANCELLED without a Pulsar status file" in output["misc_info"]
+            self._assert_runner_still_works(history_id)
+
+    def test_cancelled_outside_galaxy(self):
+        with self.dataset_populator.test_history() as history_id:
+            job_id, uuid, response = self._start_sleeping_job(history_id)
+            self._tapis().cancel_job(uuid, token=FAKE_ACCESS_TOKEN)
+            assert self.dataset_populator.wait_for_job(job_id) == "error", self._job(job_id)
+            output = self.dataset_populator.get_history_dataset_details(
+                history_id, dataset=response["outputs"][0], assert_ok=False
+            )
+            assert output["state"] == "error"
+            assert "Tapis job CANCELLED without a Pulsar status file" in output["misc_info"]
+            self._assert_runner_still_works(history_id)
+
+
+class TestPulsarTapisLocalRestartIntegration(PulsarTapisLocalTestCase):
+    def test_job_survives_galaxy_restart(self):
+        history_id = self.dataset_populator.new_history()
+        job_id, uuid, response = self._start_sleeping_job(history_id, sleep_time=15)
+        self.restart()
+        self.dataset_populator = DatasetPopulator(self.galaxy_interactor)
+        self.dataset_populator.wait_for_job(job_id, assert_ok=True)
+        assert self._tapis_status(uuid) == "FINISHED"
+        content = self.dataset_populator.get_history_dataset_content(history_id, dataset=response["outputs"][0])
+        assert content == "sleepy\n"
+
+
+instance = integration_util.integration_module_instance(TestPulsarTapisLocalIntegration)
+
+test_tools = integration_util.integration_tool_runner(
+    [
+        "cat_default",
+        "cat_user_defined",
+        "collection_nested_default",
+        "collection_creates_dynamic_nested_from_json",
+        "composite",
+        "simple_constructs",
+        "multi_data_param",
+        "output_filter",
+        "vcf_bgzip_test",
+        "environment_variables",
+        "multi_output_assign_primary_ext_dbkey",
+        "job_properties",
+        "strict_shell",
+        "tool_provided_metadata_9",
+        "simple_constructs_y",
+        "composite_output",
+        "composite_output_tests",
+        "detect_errors",
+        "tool_directory_copy",
+        "create_directory_index",
+        "dataset_path",
+        "directory_or_file_user_defined",
+        "collection_split_on_column",
+    ]
+)

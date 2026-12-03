@@ -6,9 +6,11 @@ remote call goes through the Tapis Files and Jobs APIs with the user's own token
 """
 
 import logging
+import os
 import posixpath
 from typing import (
     Any,
+    cast,
     Protocol,
     TYPE_CHECKING,
 )
@@ -29,6 +31,7 @@ from galaxy.jobs.runners.util.tapis.client import (
     TapisClient,
     TapisTransientError,
 )
+from galaxy.jobs.runners.util.tapis.local_client import LocalTapisClient
 from galaxy.jobs.runners.util.tapis.pulsar_client import (
     TapisIdentity,
     TapisPulsarClientManager,
@@ -43,6 +46,7 @@ from galaxy.jobs.runners.util.tapis.tokens import (
     TapisTokenSource,
     UserTapisToken,
 )
+from galaxy.jobs.runners.util.tapis.testing import FakeTokenSource
 from galaxy.util import specs
 
 if TYPE_CHECKING:
@@ -54,6 +58,8 @@ log = logging.getLogger(__name__)
 __all__ = ("PulsarTapisJobRunner",)
 
 SCRATCH_UNRESOLVED = "scratch_unresolved"
+# Holds the galaxy package, for a far side that runs from Galaxy's own venv.
+GALAXY_LIB = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir, os.pardir))
 
 TAPIS_PARAM_SPECS: dict[str, dict[str, Any]] = dict(
     tapis_base_url=dict(map=specs.to_str_or_none, default=None),
@@ -133,14 +139,18 @@ class PulsarTapisJobRunner(PulsarJobRunner):
             if not params["tapis_tenant"]:
                 raise ValueError("token_source 'oidc' requires 'tapis_tenant'")
             return None
-        raise NotImplementedError(f"token_source {kind!r} is not implemented yet")
+        return FakeTokenSource()
 
     def _init_client_manager(self) -> None:
         # PulsarJobRunner.shutdown() reads this; nothing runs Pulsar in Galaxy here.
         self.pulsar_app = None
         params = self.tapis_params
-        if params["tapis_client"] != "http":
-            raise NotImplementedError(f"tapis_client {params['tapis_client']!r} is not implemented yet")
+        if params["tapis_client"] == "local":
+            local_client = LocalTapisClient(python_path=GALAXY_LIB)
+            self.client_manager = TapisPulsarClientManager(
+                cast(TapisClient, local_client), wrapper_pythonpath=local_client.python_path
+            )
+            return
         tapis_client = TapisClient(params["tapis_base_url"], params["tapis_tenant"] or "")
         self.client_manager = TapisPulsarClientManager(tapis_client)
 

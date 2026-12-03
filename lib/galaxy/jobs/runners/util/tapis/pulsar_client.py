@@ -168,6 +168,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         super().__init__(destination_params, job_id, client_manager)
         self._identity = identity
         self._tapis: TapisClient = client_manager.tapis_client
+        self._wrapper_pythonpath = client_manager.wrapper_pythonpath
         params = self.destination_params
         self.exec_system_id: str = params.get("exec_system_id") or ""
         if not self.exec_system_id:
@@ -273,7 +274,12 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         control_dir = self._control_dir
         wrapper_path = posixpath.join(control_dir, WRAPPER_FILE)
         assert self.pulsar_venv
-        wrapper = render_wrapper(job_directory=self._job_dir, pulsar_venv=self.pulsar_venv, job_id=str(self.job_id))
+        wrapper = render_wrapper(
+            job_directory=self._job_dir,
+            pulsar_venv=self.pulsar_venv,
+            job_id=str(self.job_id),
+            pythonpath=self._wrapper_pythonpath,
+        )
         token = self._identity.token
         self._ensure_directory(self._job_dir)
         self._ensure_directory(control_dir)
@@ -456,8 +462,10 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
 class TapisPulsarClientManager:
     manager_name = DEFAULT_MANAGER
 
-    def __init__(self, tapis_client: TapisClient) -> None:
+    def __init__(self, tapis_client: TapisClient, *, wrapper_pythonpath: str | None = None) -> None:
         self.tapis_client = tapis_client
+        # Only for the local client: LS6's Pulsar venv has its own galaxy-util.
+        self.wrapper_pythonpath = wrapper_pythonpath
 
     def get_client(
         self,
