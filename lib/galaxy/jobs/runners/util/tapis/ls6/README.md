@@ -78,6 +78,22 @@ runners:
         tapis_status_poll_interval: 30
 ```
 
+Jobs run as Slurm BATCH jobs on compute nodes. A destination sets its queue,
+allocation and limits in `tapis_job_params`:
+
+```yaml
+execution:
+    environments:
+        tapis_ls6:
+            runner: pulsar_tapis
+            tapis_job_params:
+                execSystemLogicalQueue: development # or normal
+                schedulerOptions: "-A <allocation>"
+                maxMinutes: 60
+```
+
+Leave `tapis_job_params.jobType` unset: `FORK` would run jobs on the login node.
+
 A destination that runs tools in Apptainer containers of their biocontainers
 images:
 
@@ -115,6 +131,9 @@ check them.
 
 Interactive tools aren't supported on this runner. Galaxy stops them with
 `stop_without_failing`, and a job stopped that way collects no outputs.
+
+A stopped job's Tapis job is cancelled at its next status check, so the cancel
+can lag by up to one `tapis_status_poll_interval`.
 
 The runner stores `outputs_to_working_directory: false` in each job's
 destination params. Galaxy merges a job's earlier destination params into its
