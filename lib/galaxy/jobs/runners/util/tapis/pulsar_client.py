@@ -139,6 +139,14 @@ class PulsarOutputNotFound(Exception):
     """
 
 
+class PulsarOutputFetchError(OSError):
+    """Tapis refused or failed to send a declared output for some reason other than its absence.
+
+    An ``OSError`` (but not ``FileNotFoundError``) so Pulsar's collector fails the job
+    rather than treating a work-directory output as one the tool never wrote.
+    """
+
+
 def tapis_to_pulsar_status(status: TapisJobStatus) -> str:
     return _PULSAR_STATUS[status]
 
@@ -374,7 +382,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         except TapisApiError as exc:
             if exc.status == 404:
                 raise PulsarOutputNotFound(f"Output {name!r} is not in the Pulsar job directory") from exc
-            raise
+            raise PulsarOutputFetchError(f"Could not download output {name!r}: {exc}") from exc
 
     @_transport_errors
     def find_unrecorded_job(self) -> str | None:
