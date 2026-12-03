@@ -155,6 +155,8 @@ def test_launch_drops_resubmission_count():
 
     message = json.loads(tapis.uploads[f"{CONTROL_DIR}/{pulsar_remote.LAUNCH_FILE}"])
     assert "resubmission_count" not in message
+    # It is still how a later search tells this attempt's job from the one before.
+    assert tapis.submits[0]["tags"] == [f"galaxy-job:{JOB_ID}", "galaxy-attempt:1"]
 
 
 def test_launch_passes_cvmfsexec_through():
@@ -223,7 +225,7 @@ def test_launch_request_shape():
     assert request["maxMinutes"] == 30
     assert request["nodeCount"] == 1
     assert request["coresPerNode"] == 4
-    assert request["tags"] == [f"galaxy-job:{JOB_ID}"]
+    assert request["tags"] == [f"galaxy-job:{JOB_ID}", "galaxy-attempt:0"]
 
     control_files = {
         pulsar_remote.LAUNCH_FILE,

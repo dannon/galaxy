@@ -42,6 +42,10 @@ from galaxy.jobs.runners.util.tapis.pulsar_remote import (
     WRAPPER_ERROR_FILE,
     WRAPPER_FILE,
 )
+from galaxy.jobs.runners.util.tapis.reconcile import (
+    attempt_tag,
+    job_tag,
+)
 from galaxy.jobs.runners.util.tapis.request_params import (
     int_or_none,
     normalize_scheduler_options,
@@ -112,6 +116,16 @@ class TapisTransport(Protocol):
     def cancel_job(self, uuid: str, *, token: str) -> None: ...
 
     def get_system(self, system_id: str, *, token: str) -> dict[str, Any]: ...
+
+    def search_jobs_by_tag(self, tag: str, *, token: str) -> list[dict[str, Any]]: ...
+
+
+class AmbiguousSubmission(Exception):
+    """More than one live Tapis job claims to be this attempt; adopting either would orphan the other."""
+
+    def __init__(self, uuids: list[str]) -> None:
+        self.uuids = uuids
+        super().__init__(f"live Tapis jobs {', '.join(uuids)} were all launched for this job")
 
 
 class PulsarOutputNotFound(Exception):
@@ -226,10 +240,19 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
             self._tapis.files_mkdir(self.exec_system_id, path, token=self._identity.token)
             self._made_directories.add(path)
 
+    @property
+    def _resubmission_count(self) -> int:
+        return int_or_none(self.destination_params.get("resubmission_count")) or 0
+
+    @property
+    def _submit_tags(self) -> list[str]:
+        # The attempt tag keeps a resubmission from adopting the attempt before it, which
+        # shares this directory and may still be ending.
+        return [job_tag(self.job_id), attempt_tag(self._resubmission_count)]
+
     def _clean_resubmitted_attempt(self) -> None:
         """Galaxy's own clean() before a resubmission swallows errors; stale state must not survive one."""
-        resubmission_count = int_or_none(self.destination_params.get("resubmission_count")) or 0
-        if resubmission_count > 0 and not self._clean_succeeded:
+        if self._resubmission_count > 0 and not self._clean_succeeded:
             self.clean()
 
     @_transport_errors
@@ -346,6 +369,35 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
             if exc.status == 404:
                 raise PulsarOutputNotFound(f"Output {name!r} is not in the Pulsar job directory") from exc
             raise
+
+    @_transport_errors
+    def find_unrecorded_job(self) -> str | None:
+        """A live Tapis job this attempt already launched from its directory, when Galaxy never recorded its id.
+
+        Raises :class:`AmbiguousSubmission` when more than one qualifies.
+        """
+        # launch() writes this before it submits, so without it nothing was submitted.
+        if self._download_control_file(LAUNCH_FILE) is None:
+            return None
+        token = self._identity.token
+        wanted_tags = set(self._submit_tags)
+        live: list[str] = []
+        for record in self._tapis.search_jobs_by_tag(job_tag(self.job_id), token=token) or []:
+            uuid = record.get("uuid") if isinstance(record, dict) else None
+            if not uuid or str(uuid) in live:
+                continue
+            # Search results are summaries, and how Tapis matches a tag isn't pinned down;
+            # the full record says which attempt and directory a job belongs to.
+            job = self._tapis.get_job(str(uuid), token=token)
+            if (
+                not is_terminal(TapisJobStatus.coerce(str(job.get("status"))))
+                and wanted_tags.issubset(job.get("tags") or [])
+                and job.get("execSystemExecDir") == self._control_dir
+            ):
+                live.append(str(uuid))
+        if len(live) > 1:
+            raise AmbiguousSubmission(live)
+        return live[0] if live else None
 
     @_transport_errors
     def kill(self) -> None:
@@ -473,7 +525,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
             "execSystemOutputDir": control_dir,
             **archive_fields,
             "parameterSet": parameter_set,
-            "tags": [f"galaxy-job:{self.job_id}"],
+            "tags": self._submit_tags,
         }
         queue = self.tapis_job_params.get("execSystemLogicalQueue") or self.tapis_job_params.get("queue")
         if queue:

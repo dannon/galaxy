@@ -24,12 +24,13 @@ def _client():
     return LocalTapisClient(python_path="/unused")
 
 
-def _submit(client, tmp_path, script):
+def _submit(client, tmp_path, script, tags=None):
     wrapper = tmp_path / "wrapper.sh"
     wrapper.write_text(f"#!/bin/bash\nset -u\n{script}\n")
     request = {
         "execSystemExecDir": str(tmp_path),
         "parameterSet": {"appArgs": [{"name": "wrapperPath", "arg": str(wrapper)}]},
+        "tags": tags or [],
     }
     return client.submit_job(request, token=TOKEN)["uuid"]
 
@@ -181,3 +182,19 @@ def test_systems_pass_the_per_user_check():
     require_per_user_system(_client(), SYSTEM, TOKEN)
     with pytest.raises(PerUserSystemError):
         require_per_user_system(_client(), SYSTEM, "a real user's token")
+
+
+def test_jobs_are_found_by_tag(tmp_path):
+    client = _client()
+    tag = f"galaxy-job:{tmp_path.name}"
+    tagged = _submit(client, tmp_path, "exit 0", tags=[tag, "galaxy-attempt:0"])
+    _submit(client, tmp_path, "exit 0", tags=[f"{tag}0"])
+
+    found = client.search_jobs_by_tag(tag, token=TOKEN)
+
+    assert [record["uuid"] for record in found] == [tagged]
+    job = client.get_job(tagged, token=TOKEN)
+    assert job["tags"] == [tag, "galaxy-attempt:0"]
+    assert job["execSystemExecDir"] == str(tmp_path)
+    with pytest.raises(TapisApiError):
+        client.search_jobs_by_tag(tag, token="a real user's token")

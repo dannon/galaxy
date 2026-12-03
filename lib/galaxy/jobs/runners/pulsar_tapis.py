@@ -33,6 +33,7 @@ from galaxy.jobs.runners.util.tapis.client import (
 )
 from galaxy.jobs.runners.util.tapis.local_client import LocalTapisClient
 from galaxy.jobs.runners.util.tapis.pulsar_client import (
+    AmbiguousSubmission,
     TapisIdentity,
     TapisPulsarClientManager,
     TapisPulsarJobClient,
@@ -277,7 +278,52 @@ class PulsarTapisJobRunner(PulsarJobRunner):
                 job_wrapper.fail(PER_USER_SYSTEM_FAILURE)
                 return
             self._per_user_systems.add(exec_system_id)
+        if not job.job_runner_external_id and self._adopt_unrecorded_job(job_wrapper, identity):
+            return
         super().queue_job(job_wrapper)
+
+    def _adopt_unrecorded_job(self, job_wrapper: "MinimalJobWrapper", identity: TapisIdentity) -> bool:
+        """Watch the Tapis job an earlier attempt to queue this one submitted but never recorded.
+
+        A handler that stops between submitting and recording the uuid requeues the job;
+        submitting again would run it twice. True when the job needs nothing more from queue_job.
+        """
+        job = job_wrapper.get_job()
+        try:
+            client = self.get_client(self._wrapper_params(job_wrapper), job_wrapper.job_id, identity=identity)
+        except ValueError:
+            # A misconfigured destination; PulsarJobRunner fails the job for it.
+            return False
+        try:
+            uuid = client.find_unrecorded_job()
+        except AmbiguousSubmission as exc:
+            log.error("(%s) Not resubmitting: %s", job_wrapper.job_id, exc)
+            job_wrapper.fail(
+                f"More than one Tapis job ({', '.join(exc.uuids)}) is running for this job, so it was not "
+                "resubmitted. Please contact the Galaxy administrator."
+            )
+            return True
+        except Exception:
+            log.exception("(%s) Could not check Tapis for an earlier submission", job_wrapper.job_id)
+            job_wrapper.fail(
+                "An earlier submission of this job may have reached Tapis, and Galaxy could not confirm "
+                "either way, so it was not resubmitted. Retry once Tapis is reachable."
+            )
+            return True
+        if uuid is None:
+            return False
+        log.warning("(%s) Adopting Tapis job %s instead of resubmitting", job_wrapper.job_id, uuid)
+        # The job wasn't prepared again, so it stands where recover() would leave it.
+        job_wrapper.command_line = job.get_command_line()
+        job_destination = job_wrapper.job_destination
+        # As queue_job would have before recording the uuid, so the stored destination matches.
+        self._populate_parameter_defaults(job_destination)
+        job_wrapper.set_job_destination(job_destination, external_id=uuid, flush=True, job=job)
+        job_state = AsynchronousJobState(job_wrapper=job_wrapper, job_destination=job_destination, job_id=uuid)
+        job_state.old_state = model.Job.states.NEW
+        job_state.running = False
+        self.monitor_job(job_state)
+        return True
 
     def _find_container(
         self,
@@ -332,8 +378,8 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         client_manager: TapisPulsarClientManager = self.client_manager
         return client_manager.get_client(self._client_params(job_destination_params), str(job_id), **get_client_kwds)
 
-    def get_client_from_wrapper(self, job_wrapper: "MinimalJobWrapper") -> TapisPulsarJobClient:
-        # PulsarJobRunner's body, repeated because it calls get_client with no way to pass the identity.
+    @staticmethod
+    def _wrapper_params(job_wrapper: "MinimalJobWrapper") -> dict[str, Any]:
         job = job_wrapper.get_job()
         params = job_wrapper.job_destination.params.copy()
         params["resubmission_count"] = job.resubmission_count
@@ -341,8 +387,17 @@ class PulsarTapisJobRunner(PulsarJobRunner):
             for key, value in params.items():
                 if value and isinstance(value, str):
                     params[key] = model.User.expand_user_properties(user, value)
+        return params
+
+    def get_client_from_wrapper(self, job_wrapper: "MinimalJobWrapper") -> TapisPulsarJobClient:
+        # PulsarJobRunner's body, repeated because it calls get_client with no way to pass the identity.
         env = job_wrapper.job_destination.env.copy()
-        return self.get_client(params, job_wrapper.job_id, env, identity=self._tapis_identity(job))
+        return self.get_client(
+            self._wrapper_params(job_wrapper),
+            job_wrapper.job_id,
+            env,
+            identity=self._tapis_identity(job_wrapper.get_job()),
+        )
 
     def get_client_from_state(self, job_state: AsynchronousJobState) -> TapisPulsarJobClient:
         job_wrapper = job_state.job_wrapper

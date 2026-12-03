@@ -106,6 +106,10 @@ class FakeTapisClient:
         self.system = system if system is not None else {"effectiveUserId": "${apiUserId}"}
         self.calls: list[tuple[Any, ...]] = []
         self.tokens: set[str] = set()
+        self.files: dict[str, bytes] = {}
+        # uuid -> full job record, for the jobs a tag search finds.
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.search_error: Exception | None = None
 
     def _record(self, token, *call):
         self.tokens.add(token)
@@ -117,10 +121,19 @@ class FakeTapisClient:
 
     def get_job(self, uuid, *, token):
         self._record(token, "get_job", uuid)
-        return {"lastMessage": "the scheduler reported NODE_FAIL"}
+        return self.jobs.get(uuid, {"lastMessage": "the scheduler reported NODE_FAIL"})
+
+    def search_jobs_by_tag(self, tag, *, token):
+        self._record(token, "search", tag)
+        if self.search_error:
+            raise self.search_error
+        # Summaries, as Tapis returns them: no tags or directories.
+        return [{"uuid": uuid, "status": job["status"]} for uuid, job in self.jobs.items()]
 
     def files_download(self, system_id, path, *, token):
         self._record(token, "download", path)
+        if path in self.files:
+            return self.files[path]
         raise TapisApiError(404, "file not found")
 
     def cancel_job(self, uuid, *, token):
@@ -175,6 +188,7 @@ class FakeJobWrapper:
             job_runner_external_id=TAPIS_UUID,
             destination_params=dict(destination_params or {}),
             get_external_output_metadata=lambda: [],
+            get_command_line=lambda: "cat input.txt > output.txt",
         )
         self.job.get_job_runner_external_id = lambda: self.job.job_runner_external_id
         self.fail_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
@@ -748,7 +762,7 @@ def test_per_user_system_check_passes_once_per_system(tmp_path):
 
     assert prepared == [first, second]
     assert first.fail_calls == second.fail_calls == []
-    assert tapis.calls == [("get_system", SYSTEM)]
+    assert [call for call in tapis.calls if call[0] == "get_system"] == [("get_system", SYSTEM)]
 
 
 JOB_DIRECTORY = f"{JOBS_DIRECTORY}/{GALAXY_JOB_ID}"
@@ -845,3 +859,139 @@ def test_bind_guard_checks_the_image_path_the_far_side_gets():
     assert pulsar_tapis_runner.unreachable_container_paths(container, JOB_DIRECTORY, compute_environment) == [
         "/srv/galaxy/images/busybox.sif"
     ]
+
+
+CONTROL_DIRECTORY = f"{JOB_DIRECTORY}/_tapis"
+LAUNCH_PATH = f"{CONTROL_DIRECTORY}/pulsar_launch.json"
+ORPHAN_UUID = "9f3c2a10-aaaa-bbbb-cccc-ddddeeeeffff-007"
+
+
+def _tapis_job(status="RUNNING", attempt=0, exec_dir=CONTROL_DIRECTORY):
+    return {
+        "status": status,
+        "tags": [f"galaxy-job:{GALAXY_JOB_ID}", f"galaxy-attempt:{attempt}"],
+        "execSystemExecDir": exec_dir,
+    }
+
+
+def _orphaned(jobs, launched=True):
+    """Tapis as a handler restart leaves it: maybe a launch file, and the jobs tagged for this Galaxy job."""
+    tapis = FakeTapisClient()
+    if launched:
+        tapis.files[LAUNCH_PATH] = b"{}"
+    tapis.jobs = dict(jobs)
+    return tapis
+
+
+def _record_persisted(job_wrapper):
+    persisted: list[tuple[Any, Any]] = []
+    job_wrapper.set_job_destination = lambda destination, external_id=None, flush=True, job=None: persisted.append(
+        (destination, external_id)
+    )
+    return persisted
+
+
+@pytest.mark.parametrize("status", ["QUEUED", "RUNNING", "BLOCKED"])
+def test_orphan_adopted_not_resubmitted(tmp_path, status):
+    tapis = _orphaned({ORPHAN_UUID: _tapis_job(status)})
+    runner = _runner(tapis=tapis)
+    prepared = _record_prepared_jobs(runner)
+    job_wrapper = _queued_job_wrapper(tmp_path, {"tapis_job_params": {"maxMinutes": 10}})
+    persisted = _record_persisted(job_wrapper)
+
+    runner.queue_job(job_wrapper)
+
+    assert job_wrapper.fail_calls == []
+    # Nothing staged or submitted: the job is just watched again.
+    assert prepared == []
+    assert not [call for call in tapis.calls if call[0] in ("upload", "mkdir", "submit")]
+    ((destination, external_id),) = persisted
+    assert external_id == ORPHAN_UUID
+    # Recorded as a fresh submit would have recorded it.
+    assert destination.params["remote_metadata"] == "false"
+    assert TOKEN not in repr(destination.params)
+    job_state = runner.monitor_queue.get_nowait()
+    assert job_state.job_id == ORPHAN_UUID
+    assert job_state.job_wrapper is job_wrapper
+    assert job_wrapper.command_line == "cat input.txt > output.txt"
+    assert ("search", f"galaxy-job:{GALAXY_JOB_ID}") in tapis.calls
+    assert tapis.tokens == {TOKEN}
+
+
+@pytest.mark.parametrize(
+    "jobs,launched",
+    [
+        ({ORPHAN_UUID: _tapis_job()}, False),
+        ({ORPHAN_UUID: _tapis_job("FINISHED")}, True),
+        ({ORPHAN_UUID: _tapis_job("CANCELLED")}, True),
+        # A resubmission shares the directory and job tag with the attempt before it.
+        ({ORPHAN_UUID: _tapis_job(attempt=1)}, True),
+        # Another Galaxy's job with the same id, in its own directory.
+        ({ORPHAN_UUID: _tapis_job(exec_dir="/scratch/07/alice/other-galaxy/7/_tapis")}, True),
+        ({}, True),
+    ],
+    ids=["never-launched", "finished", "cancelled", "other-attempt", "other-directory", "no-match"],
+)
+def test_orphan_check_submits_when_nothing_live_was_launched(tmp_path, jobs, launched):
+    tapis = _orphaned(jobs, launched=launched)
+    runner = _runner(tapis=tapis)
+    prepared = _record_prepared_jobs(runner)
+    job_wrapper = _queued_job_wrapper(tmp_path)
+
+    runner.queue_job(job_wrapper)
+
+    assert prepared == [job_wrapper]
+    assert job_wrapper.fail_calls == []
+    assert runner.monitor_queue.empty()
+    if not launched:
+        assert not [call for call in tapis.calls if call[0] == "search"]
+
+
+def test_orphan_check_skipped_for_a_recorded_job(tmp_path):
+    tapis = _orphaned({ORPHAN_UUID: _tapis_job()})
+    runner = _runner(tapis=tapis)
+    prepared = _record_prepared_jobs(runner)
+    job_wrapper = _queued_job_wrapper(tmp_path)
+    job_wrapper.job.job_runner_external_id = TAPIS_UUID
+
+    runner.queue_job(job_wrapper)
+
+    assert prepared == [job_wrapper]
+    assert [call for call in tapis.calls if call[0] != "get_system"] == []
+
+
+@pytest.mark.parametrize(
+    "search_error",
+    [TapisTransientError(503, "service unavailable"), TapisApiError(400, "bad search")],
+    ids=["transient", "api-error"],
+)
+def test_orphan_check_failure_fails_closed(tmp_path, caplog, search_error):
+    tapis = _orphaned({})
+    tapis.search_error = search_error
+    runner = _runner(tapis=tapis)
+    prepared = _record_prepared_jobs(runner)
+    job_wrapper = _queued_job_wrapper(tmp_path)
+
+    runner.queue_job(job_wrapper)
+
+    # Not knowing is not permission to submit a second, charged job.
+    assert prepared == []
+    ((args, kwds),) = job_wrapper.fail_calls
+    assert "could not confirm" in args[0]
+    assert runner.monitor_queue.empty()
+    assert TOKEN not in caplog.text
+
+
+def test_two_live_orphans_are_not_adopted(tmp_path):
+    other = "11111111-2222-3333-4444-555555555555-007"
+    tapis = _orphaned({ORPHAN_UUID: _tapis_job(), other: _tapis_job("QUEUED")})
+    runner = _runner(tapis=tapis)
+    prepared = _record_prepared_jobs(runner)
+    job_wrapper = _queued_job_wrapper(tmp_path)
+
+    runner.queue_job(job_wrapper)
+
+    assert prepared == []
+    ((args, kwds),) = job_wrapper.fail_calls
+    assert ORPHAN_UUID in args[0] and other in args[0]
+    assert runner.monitor_queue.empty()
