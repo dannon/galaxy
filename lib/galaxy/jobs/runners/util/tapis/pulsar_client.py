@@ -19,12 +19,10 @@ import yaml
 from pulsar.client.client import BaseRemoteConfiguredJobClient
 from pulsar.client.util import ExternalId
 
-from galaxy.jobs.runners.tapis import (
-    _int_or_none,
-    _normalize_scheduler_options,
-    WRAPPER_APP_ARG_NAME,
+from galaxy.jobs.runners.util.tapis.client import (
+    TapisApiError,
+    TapisClient,
 )
-from galaxy.jobs.runners.util.tapis.client import TapisClient
 from galaxy.jobs.runners.util.tapis.pulsar_remote import (
     APP_CONFIG_FILE,
     CONTROL_DIR,
@@ -34,12 +32,18 @@ from galaxy.jobs.runners.util.tapis.pulsar_remote import (
     STATUS_SCRIPT_FILE,
     WRAPPER_FILE,
 )
+from galaxy.jobs.runners.util.tapis.request_params import (
+    int_or_none,
+    normalize_scheduler_options,
+    WRAPPER_APP_ARG_NAME,
+)
 
 log = logging.getLogger(__name__)
 
 # Read by path rather than imported: it imports pulsar.main, which Galaxy doesn't need.
 STATUS_SCRIPT_PATH = os.path.join(os.path.dirname(__file__), "pulsar_full_status.py")
 
+DEFAULT_MANAGER = "_default_"
 # The app config's own values win over these so each job keeps its own persistence.
 _PROTECTED_APP_CONFIG_KEYS = ("staging_directory", "persistence_directory")
 _RESOURCE_KEYS = ("maxMinutes", "nodeCount", "coresPerNode")
@@ -60,6 +64,33 @@ def archive_settings(exec_system_id: str, control_dir: str) -> tuple[dict[str, A
     # itself. If a live job shows otherwise, archive to f"{control_dir}/archive" with
     # {"includes": [FULL_STATUS_FILE]} instead.
     return {"archiveSystemId": exec_system_id, "archiveSystemDir": control_dir, "archiveOnAppError": True}, None
+
+
+def merge_app_config(rendered: dict[str, Any], caller: dict[str, Any] | None) -> dict[str, Any]:
+    """Overlay a destination's ``pulsar_app_config`` on the rendered per-job app config.
+
+    Caller options for the default manager (as ``manager`` or ``managers._default_``)
+    merge into the rendered one, whose own settings win; other managers are dropped.
+    """
+    app_config = dict(caller or {})
+    manager_options = dict(app_config.pop("manager", None) or {})
+    caller_managers = dict(app_config.pop("managers", None) or {})
+    manager_options.update(caller_managers.pop(DEFAULT_MANAGER, None) or {})
+    if caller_managers:
+        # pulsar-submit only drives the default manager; others would just be built and idle.
+        log.warning("Ignoring pulsar_app_config managers other than %s: %s", DEFAULT_MANAGER, sorted(caller_managers))
+    # Manager-level directories would override the per-job app-level ones.
+    for key in _PROTECTED_APP_CONFIG_KEYS:
+        manager_options.pop(key, None)
+    for key, value in rendered.items():
+        if key == "managers":
+            continue
+        if key in _PROTECTED_APP_CONFIG_KEYS:
+            app_config[key] = value
+        else:
+            app_config.setdefault(key, value)
+    app_config["managers"] = {DEFAULT_MANAGER: {**manager_options, **rendered["managers"][DEFAULT_MANAGER]}}
+    return app_config
 
 
 class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]  # pulsar is untyped
@@ -108,6 +139,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         contents: str | bytes | None = None,
         action_type: str = "transfer",
     ) -> dict[str, str]:
+        # action_type is ignored: on this transport every staged file goes through the Tapis Files API.
         remote = self.job_directory.calculate_path(name or os.path.basename(path), input_type)
         self._ensure_directory(self._job_dir)
         # As the native stager does: don't count on a Files upload creating its parent.
@@ -158,13 +190,9 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         if job_config and "touch_outputs" in job_config:
             message["touch_outputs"] = job_config["touch_outputs"]
 
-        app_config = dict(pulsar_app_config or {})
-        rendered = render_app_config(self._identity.jobs_directory, self._job_dir)
-        for key, value in rendered.items():
-            if key in _PROTECTED_APP_CONFIG_KEYS:
-                app_config[key] = value
-            else:
-                app_config.setdefault(key, value)
+        app_config = merge_app_config(
+            render_app_config(self._identity.jobs_directory, self._job_dir), pulsar_app_config
+        )
 
         control_dir = self._control_dir
         wrapper_path = posixpath.join(control_dir, WRAPPER_FILE)
@@ -185,14 +213,17 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         )
 
         response = self._tapis.submit_job(self._submit_request(control_dir, wrapper_path), token=token)
-        uuid = str(response["uuid"])
+        uuid = response.get("uuid") if isinstance(response, dict) else None
+        if not uuid:
+            raise TapisApiError(0, f"Tapis job submission for Galaxy job {self.job_id} returned no job uuid")
+        uuid = str(uuid)
         log.info("Submitted Tapis job %s for Pulsar job %s", uuid, self.job_id)
         return ExternalId(uuid)
 
     def _submit_request(self, control_dir: str, wrapper_path: str) -> dict[str, Any]:
         archive_fields, archive_filter = archive_settings(self.exec_system_id, control_dir)
         parameter_set: dict[str, Any] = {"appArgs": [{"name": WRAPPER_APP_ARG_NAME, "arg": wrapper_path}]}
-        scheduler_options = _normalize_scheduler_options(self.tapis_job_params.get("schedulerOptions"))
+        scheduler_options = normalize_scheduler_options(self.tapis_job_params.get("schedulerOptions"))
         if scheduler_options:
             parameter_set["schedulerOptions"] = scheduler_options
         if archive_filter:
@@ -214,14 +245,14 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         if queue:
             request["execSystemLogicalQueue"] = queue
         for key in _RESOURCE_KEYS:
-            value = _int_or_none(self.tapis_job_params.get(key))
+            value = int_or_none(self.tapis_job_params.get(key))
             if value is not None:
                 request[key] = value
         return request
 
 
 class TapisPulsarClientManager:
-    manager_name = "_default_"
+    manager_name = DEFAULT_MANAGER
 
     def __init__(self, tapis_client: TapisClient) -> None:
         self.tapis_client = tapis_client
