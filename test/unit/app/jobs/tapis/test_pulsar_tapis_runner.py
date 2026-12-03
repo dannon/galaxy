@@ -14,6 +14,7 @@ from typing import (
 
 import pytest
 from pulsar.client.exceptions import PulsarClientTransportError
+from sqlalchemy.exc import OperationalError
 
 from galaxy import model
 from galaxy.jobs.job_destination import JobDestination
@@ -1621,3 +1622,14 @@ def test_cancel_retry_gives_up_after_an_hour(tmp_path, caplog):
     # Once a poll interval for an hour from the first try, then no more.
     assert len(_cancel_calls(tapis)) == 3600 // 30
     assert "giving up" in caplog.text
+
+
+def test_database_error_finding_the_token_keeps_the_job_watched(tmp_path):
+    # OIDC tokens are read through the user's social_auth rows.
+    error = OperationalError("SELECT ...", {}, Exception("server closed the connection unexpectedly"))
+    runner = _runner(token_source=FakeTokenSource(error))
+    finished = _finished(runner)
+    job_state = _job_state(FakeJobWrapper(tmp_path))
+
+    assert runner.check_watched_item_state(job_state) is job_state
+    assert finished == []
