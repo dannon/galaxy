@@ -169,7 +169,7 @@ class TestPulsarTapisLocalIntegration(PulsarTapisLocalTestCase):
             assert job["exit_code"] not in (None, 0)
             assert "not_a_number" in job["tool_stderr"]
 
-    def test_far_side_failure_modes(self):
+    def test_missing_pulsar_venv_fails_the_job(self):
         # The "cat" tool is mapped to a destination whose Pulsar venv doesn't exist.
         with self.dataset_populator.test_history() as history_id:
             dataset = self.dataset_populator.new_dataset(history_id, content="abc\n", wait=True)
@@ -245,7 +245,7 @@ class TestPulsarTapisLocalIntegration(PulsarTapisLocalTestCase):
             assert "Tapis job CANCELLED without a Pulsar status file" in output["misc_info"]
             self._assert_runner_still_works(history_id)
 
-    def test_resubmitted_job_reruns_in_its_own_directory(self):
+    def test_resubmitted_job_reruns_with_its_own_status(self):
         with self.dataset_populator.test_history() as history_id:
             # Exits 4 under pulsar_tapis_tool_error, then is resubmitted to an environment where it exits 0.
             response = self.dataset_populator.run_tool("exit_code_from_env", {"input": 5}, history_id)
