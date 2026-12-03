@@ -17,6 +17,7 @@ from dataclasses import (
 )
 from typing import (
     Any,
+    ParamSpec,
     TypeVar,
 )
 
@@ -83,24 +84,25 @@ _RECONCILED = frozenset({TapisJobStatus.FINISHED, TapisJobStatus.FAILED})
 OTHER_ATTEMPT_REASON = "status file is from another attempt"
 UNREADABLE_REASON = "unreadable status file"
 
-_F = TypeVar("_F", bound=Callable[..., Any])
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
 
 
 def tapis_to_pulsar_status(status: TapisJobStatus) -> str:
     return _PULSAR_STATUS[status]
 
 
-def _transport_errors(method: _F) -> _F:
+def _transport_errors(method: Callable[_P, _R]) -> Callable[_P, _R]:
     """Turn a Tapis failure that may clear on its own into the error Galaxy keeps watching through."""
 
     @functools.wraps(method)
-    def wrapper(*args: Any, **kwds: Any) -> Any:
+    def wrapper(*args: _P.args, **kwds: _P.kwargs) -> _R:
         try:
             return method(*args, **kwds)
         except TapisTransientError as exc:
             raise PulsarClientTransportError(transport_code=exc.status, transport_message=exc.message) from exc
 
-    return wrapper  # type: ignore[return-value]
+    return wrapper
 
 
 @dataclass(frozen=True)
@@ -311,7 +313,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         status = "failed"
         body = self._download_control_file(FULL_STATUS_FILE)
         if body is None:
-            full_status = self._synthesized_failure(self._missing_status_reason(tapis_status))
+            full_status = self._synthesized_failure(*self._missing_status_reason(tapis_status))
         else:
             try:
                 parsed = json.loads(body.decode("utf-8"))
@@ -321,7 +323,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
                 full_status = self._synthesized_failure(UNREADABLE_REASON)
             elif parsed.get("tapis_job_uuid") != self._tapis_job_uuid:
                 # A resubmission reuses the job directory; an older attempt's verdict must not count.
-                full_status = self._synthesized_failure(OTHER_ATTEMPT_REASON)
+                full_status = self._synthesized_failure(OTHER_ATTEMPT_REASON + self._last_message_suffix())
             else:
                 full_status = parsed
                 if tapis_status == TapisJobStatus.FINISHED and parsed.get("status") == "complete":
@@ -342,24 +344,30 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
                 return None
             raise
 
-    def _missing_status_reason(self, tapis_status: TapisJobStatus) -> str:
+    def _missing_status_reason(self, tapis_status: TapisJobStatus) -> tuple[str, str | None]:
+        """A one-line reason and, when the wrapper left one, its error output."""
         reason = f"Tapis job {tapis_status.value} without a Pulsar status file"
         wrapper_error = self._download_control_file(WRAPPER_ERROR_FILE)
         if wrapper_error and wrapper_error.strip():
-            return f"{reason}; wrapper output:\n{wrapper_error.decode('utf-8', errors='replace')}"
+            return f"{reason}; see stderr for the wrapper output", wrapper_error.decode("utf-8", errors="replace")
+        return reason + self._last_message_suffix(), None
+
+    def _last_message_suffix(self) -> str:
         job = self._tapis.get_job(self._tapis_job_uuid, token=self._identity.token)
         last_message = job.get("lastMessage") if isinstance(job, dict) else None
-        if last_message:
-            return f"{reason}; Tapis reported: {last_message}"
-        return reason
+        return f"; Tapis reported: {last_message}" if last_message else ""
 
-    def _synthesized_failure(self, reason: str) -> dict[str, Any]:
+    def _synthesized_failure(self, reason: str, detail: str | None = None) -> dict[str, Any]:
         return {
             "complete": "true",
             "status": "failed",
-            "returncode": None,
+            # Not None: Galaxy's finish path treats a missing exit code as success, and a
+            # job cancelled outside Galaxy reaches finish_job with this dict.
+            "returncode": 1,
             "stdout": "",
-            "stderr": reason,
+            "stderr": f"{reason}\n{detail}" if detail else reason,
+            # Galaxy shows this as the job's message, which it trims to 255 characters.
+            "runner_state_message": reason,
             "job_id": str(self.job_id),
         }
 

@@ -126,9 +126,12 @@ def _client(tapis, external_id=TAPIS_UUID):
 def _assert_synthesized(full_status, *reason_parts):
     assert full_status["complete"] == "true"
     assert full_status["status"] == "failed"
-    assert full_status["returncode"] is None
+    # Galaxy's finish path treats a None exit code as success.
+    assert full_status["returncode"] == 1
     assert full_status["stdout"] == ""
     assert full_status["job_id"] == JOB_ID
+    assert full_status["runner_state_message"]
+    assert full_status["runner_state_message"] in full_status["stderr"]
     for part in reason_parts:
         assert part in full_status["stderr"]
 
@@ -196,7 +199,17 @@ def test_status_file_uuid_mismatch_fails(tapis_status):
     client = _client(tapis)
 
     assert client.get_status() == "failed"
-    _assert_synthesized(client.full_status(), "status file is from another attempt")
+    full_status = client.full_status()
+    _assert_synthesized(full_status, "status file is from another attempt", LAST_MESSAGE)
+    assert LAST_MESSAGE in full_status["runner_state_message"]
+
+
+def test_status_file_uuid_mismatch_without_last_message():
+    tapis = FakeTapisClient(status="FINISHED", files=_files(_status_file(uuid=OTHER_UUID)), job={})
+    client = _client(tapis)
+
+    assert client.get_status() == "failed"
+    assert client.full_status()["runner_state_message"] == "status file is from another attempt"
 
 
 def test_failed_with_matching_status_file():
@@ -224,7 +237,11 @@ def test_absent_status_file_uses_wrapper_error(tapis_status):
     client = _client(tapis)
 
     assert client.get_status() == "failed"
-    _assert_synthesized(client.full_status(), "ImportError: no module named pulsar")
+    full_status = client.full_status()
+    _assert_synthesized(full_status, "ImportError: no module named pulsar")
+    # The job message stays one line; the wrapper output goes to stderr only.
+    assert "without a Pulsar status file" in full_status["runner_state_message"]
+    assert "ImportError" not in full_status["runner_state_message"]
     assert not any(call[0] == "get_job" for call in tapis.calls)
 
 
@@ -234,16 +251,34 @@ def test_absent_status_file_and_wrapper_error_uses_last_message(tapis_status):
     client = _client(tapis)
 
     assert client.get_status() == "failed"
-    _assert_synthesized(client.full_status(), LAST_MESSAGE)
+    full_status = client.full_status()
+    _assert_synthesized(full_status, LAST_MESSAGE)
+    assert LAST_MESSAGE in full_status["runner_state_message"]
     assert ("get_job", TAPIS_UUID) in tapis.calls
 
 
+def test_cancelled_without_status_file_is_not_ok():
+    # Cancelled outside Galaxy: Galaxy runs finish_job, which must not read this as success.
+    tapis = FakeTapisClient(status="CANCELLED", job={"lastMessage": "Job cancelled by user alice"})
+    client = _client(tapis)
+
+    assert client.get_status() == "cancelled"
+    full_status = _client(tapis).full_status()
+    assert full_status["returncode"] is not None
+    assert full_status["returncode"] != 0
+    assert "Job cancelled by user alice" in full_status["runner_state_message"]
+    assert "without a Pulsar status file" in full_status["runner_state_message"]
+
+
 @pytest.mark.parametrize("tapis_status", ["FINISHED", "FAILED"])
-@pytest.mark.parametrize("failing_path", [FULL_STATUS_PATH, WRAPPER_ERROR_PATH, "get_job"])
+@pytest.mark.parametrize("failing_path", [FULL_STATUS_PATH, WRAPPER_ERROR_PATH, "get_job", "get_job_other_attempt"])
 def test_transient_status_read_stays_watched(tapis_status, failing_path):
     error = TapisTransientError(503, "service unavailable")
     if failing_path == "get_job":
         tapis = FakeTapisClient(status=tapis_status, job_error=error)
+    elif failing_path == "get_job_other_attempt":
+        files = _files(_status_file(uuid=OTHER_UUID))
+        tapis = FakeTapisClient(status=tapis_status, files=files, job_error=error)
     else:
         tapis = FakeTapisClient(status=tapis_status, files={failing_path: error})
     client = _client(tapis)
@@ -279,7 +314,7 @@ def test_status_from_other_attempt_rejected(stale_uuid):
     assert client.get_status() == "failed"
     full_status = client.full_status()
     _assert_synthesized(full_status, "status file is from another attempt")
-    assert full_status["returncode"] is None
+    assert full_status["returncode"] != 0
 
 
 def test_client_uses_external_id_for_tapis_and_galaxy_id_for_paths():
@@ -335,6 +370,16 @@ def test_cancelled_full_status_uses_matching_status_file():
     assert _client(tapis).full_status() == body
 
 
+@pytest.mark.parametrize("method", ["get_status", "full_status"])
+def test_missing_external_id_is_not_a_transport_error(method):
+    tapis = FakeTapisClient()
+    client = _client(tapis, external_id=None)
+
+    with pytest.raises(ValueError, match="no Tapis job id"):
+        getattr(client, method)()
+    assert tapis.calls == []
+
+
 def test_non_transient_status_file_error_propagates():
     error = TapisApiError(403, "permission denied")
     tapis = FakeTapisClient(status="FINISHED", files={FULL_STATUS_PATH: error})
@@ -361,12 +406,23 @@ def _call_status_file_read(client, tapis):
     client.full_status()
 
 
-def _call_put_file(client, tapis):
-    def fail(*args, **kwds):
-        raise TapisTransientError(503, "unavailable")
+def _fail_transiently(*args, **kwds):
+    raise TapisTransientError(503, "unavailable")
 
-    tapis.files_upload = fail
+
+def _call_put_file_mkdir(client, tapis):
+    tapis.files_mkdir = _fail_transiently
     client.put_file("/galaxy/files/dataset_1.dat", "input", contents=b"ACGT")
+
+
+def _call_put_file_contents(client, tapis):
+    tapis.files_upload = _fail_transiently
+    client.put_file("/galaxy/files/dataset_1.dat", "input", contents=b"ACGT")
+
+
+def _call_put_file_from_path(client, tapis):
+    tapis.files_upload_from = _fail_transiently
+    client.put_file("/galaxy/files/dataset_1.dat", "input")
 
 
 def _call_launch(client, tapis):
@@ -376,8 +432,24 @@ def _call_launch(client, tapis):
 
 @pytest.mark.parametrize(
     "call",
-    [_call_get_status, _call_full_status, _call_status_file_read, _call_put_file, _call_launch],
-    ids=["get_status", "full_status", "status_file_read", "put_file", "launch"],
+    [
+        _call_get_status,
+        _call_full_status,
+        _call_status_file_read,
+        _call_put_file_mkdir,
+        _call_put_file_contents,
+        _call_put_file_from_path,
+        _call_launch,
+    ],
+    ids=[
+        "get_status",
+        "full_status",
+        "status_file_read",
+        "put_file_mkdir",
+        "put_file_contents",
+        "put_file_from_path",
+        "launch",
+    ],
 )
 def test_transient_errors_keep_watching(call):
     tapis = FakeTapisClient(status="FINISHED", files=_files(_status_file()))
