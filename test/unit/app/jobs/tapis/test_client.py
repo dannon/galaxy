@@ -458,6 +458,18 @@ def test_files_download_to_streams_and_is_atomic(tmp_path):
     assert not os.path.exists(broken + ".part")
 
 
+def test_files_download_to_leaves_no_part_file_after_a_permanent_failure(tmp_path):
+    target = str(tmp_path / "out.dat")
+    client, _ = make_client(default=FakeResponse(200, chunks=[b"aaa", requests.exceptions.SSLError("cert")]))
+
+    with pytest.raises(TapisApiError) as exc:
+        client.files_download_to("s", "p", target, token=TOKEN, sleep=lambda s: None)
+
+    assert not isinstance(exc.value, TapisTransientError)
+    assert not os.path.exists(target)
+    assert not os.path.exists(target + ".part")
+
+
 def test_files_download_to_retries_transient(tmp_path):
     target = str(tmp_path / "out.dat")
     responses = [
