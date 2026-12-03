@@ -125,6 +125,9 @@ class ScratchRootResolver:
             "name": f"galaxy-scratch-probe-{tapis_username}",
             "appId": self._app_id,
             "appVersion": self._app_version,
+            # Deliberately FORK: an instant /bin/true on the login node to expand $SCRATCH,
+            # not worth a Slurm queue wait or an allocation charge.
+            "jobType": "FORK",
             "execSystemId": self._exec_system_id,
             "execSystemExecDir": probe_dir,
             "execSystemOutputDir": probe_dir,

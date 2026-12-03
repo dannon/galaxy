@@ -144,6 +144,20 @@ def test_job_that_cannot_start_fails_instead_of_staying_queued(tmp_path, monkeyp
     assert "fork failed" in client.get_job(uuid, token=TOKEN)["lastMessage"]
 
 
+@pytest.mark.parametrize("job_type", ["BATCH", "FORK"])
+def test_job_type_is_accepted_and_ignored(tmp_path, job_type):
+    client = _client()
+    wrapper = tmp_path / "wrapper.sh"
+    wrapper.write_text("#!/bin/bash\nexit 0\n")
+    request = {
+        "jobType": job_type,
+        "execSystemExecDir": str(tmp_path),
+        "parameterSet": {"appArgs": [{"name": "wrapperPath", "arg": str(wrapper)}]},
+    }
+    uuid = client.submit_job(request, token=TOKEN)["uuid"]
+    _wait_for(client, uuid, {"FINISHED"})
+
+
 def test_missing_exec_dir_is_created(tmp_path):
     client = _client()
     wrapper = tmp_path / "wrapper.sh"
