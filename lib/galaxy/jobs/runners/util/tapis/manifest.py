@@ -248,7 +248,7 @@ class TapisJobManifest:
     tapis_username: str  # from the token's tapis/username claim, never config
     exec_system_id: str
     staging_system_id: str
-    dataset_store_system_id: str  # the static-effectiveUserId Galaxy-owned store
+    dataset_store_system_id: str | None  # the static Galaxy-owned store; None uploads datasets as the user
     archive_system_id: str
     archive_system_dir: str
     remote: RemoteLayout

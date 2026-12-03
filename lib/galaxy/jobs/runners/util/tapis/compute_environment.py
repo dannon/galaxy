@@ -196,6 +196,14 @@ class TapisComputeEnvironment(ComputeEnvironment):
                 return str(rewrite)
         return str(dataset.get_file_name())
 
+    def _dataset_source_url(self, local_path: Any, remote_path: str) -> str:
+        # With no Tapis-reachable dataset store (e.g. a Galaxy outside TACC), the
+        # dataset is uploaded as the user straight to its remote path, like a
+        # control file.
+        if not self._manifest.dataset_store_system_id:
+            return tapis_url(self._manifest.staging_system_id, remote_path)
+        return tapis_url(self._manifest.dataset_store_system_id, local_path)
+
     # -- input rewrites (record staged files) ---------------------------------
 
     def input_path_rewrite(self, dataset: Any) -> str:
@@ -204,7 +212,7 @@ class TapisComputeEnvironment(ComputeEnvironment):
         staged = StagedFile(
             role=StagedFileRole.INPUT_DATASET,
             local_path=local_path,
-            tapis_source_url=tapis_url(self._manifest.dataset_store_system_id, local_path),
+            tapis_source_url=self._dataset_source_url(local_path, remote_input_path(self._layout, local_path)),
             remote_path=remote_input_path(self._layout, local_path),
             dataset_id=dataset_id,
             dataset_uuid=dataset_uuid,
@@ -226,7 +234,7 @@ class TapisComputeEnvironment(ComputeEnvironment):
             StagedFile(
                 role=StagedFileRole.INPUT_EXTRA_FILES,
                 local_path=str(local_extra),
-                tapis_source_url=tapis_url(self._manifest.dataset_store_system_id, local_extra),
+                tapis_source_url=self._dataset_source_url(local_extra, remote_extra_path),
                 remote_path=remote_extra_path,
                 dataset_id=dataset_id,
                 dataset_uuid=dataset_uuid,
@@ -244,7 +252,9 @@ class TapisComputeEnvironment(ComputeEnvironment):
         staged = StagedFile(
             role=StagedFileRole.INPUT_METADATA,
             local_path=str(metadata_value),
-            tapis_source_url=tapis_url(self._manifest.dataset_store_system_id, metadata_value),
+            tapis_source_url=self._dataset_source_url(
+                metadata_value, remote_input_metadata_path(self._layout, metadata_value)
+            ),
             remote_path=remote_input_metadata_path(self._layout, metadata_value),
             dataset_id=dataset_id,
             dataset_uuid=dataset_uuid,
