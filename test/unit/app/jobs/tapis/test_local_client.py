@@ -7,7 +7,6 @@ import time
 import psutil
 import pytest
 
-
 from galaxy.jobs.runners.util.tapis.client import TapisApiError
 from galaxy.jobs.runners.util.tapis.local_client import LocalTapisClient
 from galaxy.jobs.runners.util.tapis.systems import (

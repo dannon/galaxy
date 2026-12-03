@@ -29,7 +29,6 @@ from galaxy.jobs.runners.tapis import (
     _posix_join,
     build_remote_layout,
     find_unmapped_local_paths,
-    PerUserSystemError,
     plan_watch_action,
     ReconcileUnavailable,
     remote_tmp_dir_creation_statement,
@@ -51,6 +50,7 @@ from galaxy.jobs.runners.util.tapis.request_params import (
     normalize_scheduler_options,
     WRAPPER_APP_ARG_NAME,
 )
+from galaxy.jobs.runners.util.tapis.systems import PerUserSystemError
 from galaxy.jobs.runners.util.tapis.tokens import (
     TapisTokenError,
     UserTapisToken,
