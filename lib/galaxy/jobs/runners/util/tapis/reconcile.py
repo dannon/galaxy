@@ -41,7 +41,7 @@ JOB_TAG_NAMESPACE = "galaxy-job"
 ATTEMPT_TAG_NAMESPACE = "galaxy-attempt"
 
 
-def job_tag(galaxy_job_id: int) -> str:
+def job_tag(galaxy_job_id: int | str) -> str:
     """The searchable tag identifying all Tapis jobs for a Galaxy job."""
     return f"{JOB_TAG_NAMESPACE}:{galaxy_job_id}"
 

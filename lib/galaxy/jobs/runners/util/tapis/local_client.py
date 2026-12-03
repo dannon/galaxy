@@ -14,7 +14,10 @@ import threading
 import time
 import uuid as uuid_module
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import (
+    dataclass,
+    field,
+)
 from typing import Any
 
 import psutil
@@ -38,6 +41,8 @@ JOB_OUTPUT_FILE = "tapisjob.out"
 class _LocalJob:
     uuid: str
     status: TapisJobStatus
+    exec_dir: str
+    tags: list[str] = field(default_factory=list)
     last_message: str | None = None
     process: subprocess.Popen[bytes] | None = None
 
@@ -69,7 +74,12 @@ class LocalTapisClient:
         exec_dir = self._local_path(request["execSystemExecDir"])
         if not os.path.isfile(wrapper_path):
             raise TapisApiError(400, f"wrapper {wrapper_path} does not exist")
-        job = _LocalJob(uuid=f"{uuid_module.uuid4()}-007", status=TapisJobStatus.QUEUED)
+        job = _LocalJob(
+            uuid=f"{uuid_module.uuid4()}-007",
+            status=TapisJobStatus.QUEUED,
+            exec_dir=request["execSystemExecDir"],
+            tags=list(request.get("tags") or []),
+        )
         with _JOBS_LOCK:
             _JOBS[job.uuid] = job
         thread = threading.Thread(
@@ -137,7 +147,20 @@ class LocalTapisClient:
     def get_job(self, uuid: str, *, token: str) -> dict[str, Any]:
         self._check_token(token)
         job = self._job(uuid)
-        return {"uuid": job.uuid, "status": job.status.value, "lastMessage": job.last_message}
+        return {
+            "uuid": job.uuid,
+            "status": job.status.value,
+            "lastMessage": job.last_message,
+            "tags": list(job.tags),
+            "execSystemExecDir": job.exec_dir,
+        }
+
+    def search_jobs_by_tag(self, tag: str, *, token: str) -> list[dict[str, Any]]:
+        self._check_token(token)
+        with _JOBS_LOCK:
+            jobs = [job for job in _JOBS.values() if tag in job.tags]
+        # Summaries, as a Tapis search returns them.
+        return [{"uuid": job.uuid, "status": job.status.value} for job in jobs]
 
     def cancel_job(self, uuid: str, *, token: str) -> None:
         self._check_token(token)

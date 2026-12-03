@@ -13,7 +13,11 @@ import sys
 import tempfile
 import time
 
-from sqlalchemy import select
+from sqlalchemy import (
+    create_engine,
+    select,
+    update,
+)
 
 from galaxy import model
 from galaxy.jobs.runners.pulsar_tapis import PulsarTapisJobRunner
@@ -305,6 +309,33 @@ class TestPulsarTapisLocalRestartIntegration(PulsarTapisLocalTestCase):
         self.restart()
         self.dataset_populator = DatasetPopulator(self.galaxy_interactor)
         self.dataset_populator.wait_for_job(job_id, assert_ok=True)
+        assert self._tapis_status(uuid) == "FINISHED"
+        content = self.dataset_populator.get_history_dataset_content(history_id, dataset=response["outputs"][0])
+        assert content == "sleepy\n"
+
+    def test_unrecorded_submission_is_adopted_after_restart(self):
+        history_id = self.dataset_populator.new_history()
+        # Long enough to still be running once Galaxy is back.
+        job_id, uuid, response = self._start_sleeping_job(history_id, sleep_time=45)
+        model_job_id = self._app.security.decode_id(job_id)
+
+        def forget_external_id(config):
+            self.handle_galaxy_config_kwds(config)
+            # As if the handler stopped between submitting the Tapis job and recording its uuid.
+            engine = create_engine(config["database_connection"])
+            try:
+                with engine.begin() as connection:
+                    connection.execute(
+                        update(model.Job).where(model.Job.id == model_job_id).values(job_runner_external_id=None)
+                    )
+            finally:
+                engine.dispose()
+
+        self.restart(handle_reconfig=forget_external_id)
+        self.dataset_populator = DatasetPopulator(self.galaxy_interactor)
+        self.dataset_populator.wait_for_job(job_id, assert_ok=True)
+        # The running Tapis job was watched to the end, not submitted a second time.
+        assert self._job(job_id)["external_id"] == uuid
         assert self._tapis_status(uuid) == "FINISHED"
         content = self.dataset_populator.get_history_dataset_content(history_id, dataset=response["outputs"][0])
         assert content == "sleepy\n"
