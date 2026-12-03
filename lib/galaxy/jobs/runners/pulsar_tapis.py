@@ -10,6 +10,7 @@ import os
 import posixpath
 import tempfile
 import time
+from datetime import timedelta
 from typing import (
     Any,
     Protocol,
@@ -105,6 +106,8 @@ TAPIS_PARAM_SPECS: dict[str, dict[str, Any]] = dict(
     tapis_client=dict(map=str, valid=specs.is_in("http", "local"), default="http"),
     # Seconds between one job's Tapis status checks; Galaxy's monitor loop runs about once a second.
     tapis_status_poll_interval=dict(map=float, default=30.0),
+    # Seconds a watched job's owner may have no usable token before Galaxy gives up on the job.
+    tapis_token_error_grace=dict(map=float, default=21600.0),
 )
 # A shared tenant shouldn't see a status call per job more often than this.
 MIN_STATUS_POLL_INTERVAL = 5.0
@@ -230,6 +233,9 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         # Galaxy job id -> the client finish_job already read the final status with, for the
         # length of that finish_job call.
         self._finishing_clients: dict[int, TapisPulsarJobClient] = {}
+        # Galaxy job id -> when polling first failed to get its owner a token, and the message
+        # for the user. Monotonic, so a Galaxy restart starts the grace over.
+        self._token_errors: dict[int, tuple[float, str]] = {}
         self._token_source = self._build_token_source()
         # Looks up each user's scratch root when no jobs_directory is configured.
         self.scratch_resolver: ScratchResolver | None = None
@@ -294,6 +300,9 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         """Who the job runs as and where its Pulsar directories live; never stored anywhere."""
         user_token = self._user_token(job)
         require_header_safe_token(user_token.access_token)
+        if user_token.is_expiring(timedelta(0)):
+            # Tapis would answer 401, which reads as transient, for as long as anyone kept asking.
+            raise TapisTokenError(TapisTokenError.REFRESH_FAILED, "access token has expired")
         jobs_directory = self.tapis_params["jobs_directory"]
         if not jobs_directory:
             if self.scratch_resolver is None:
@@ -497,9 +506,12 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         try:
             identity = self._tapis_identity(job)
         except (TapisTokenError, TapisTransientError) as exc:
+            if isinstance(exc, TapisTokenError):
+                self._token_errors.setdefault(job_wrapper.job_id, (self._clock(), token_error_message(exc)))
             # Polling treats anything but a transport error as the job being over; a
             # token refresh or scratch lookup can recover, so keep watching instead.
             raise PulsarClientTransportError(transport_message=str(exc)) from None
+        self._token_errors.pop(job_wrapper.job_id, None)
         try:
             return self.get_client(
                 job_state.job_destination.params,
@@ -520,10 +532,27 @@ class PulsarTapisJobRunner(PulsarJobRunner):
             return job_state
         next_poll = self._next_status_poll[job_id] = now + self.tapis_params["tapis_status_poll_interval"]
         result = super().check_watched_item_state(job_state)
-        # finish_job may already have put the job back to watch, with its own next poll.
-        if result is None and self._next_status_poll.get(job_id) == next_poll:
-            self._next_status_poll.pop(job_id, None)
+        if result is not None and self._token_grace_is_over(job_state):
+            result = None
+        if result is None:
+            self._token_errors.pop(job_id, None)
+            # finish_job may already have put the job back to watch, with its own next poll.
+            if self._next_status_poll.get(job_id) == next_poll:
+                self._next_status_poll.pop(job_id, None)
         return result
+
+    def _token_grace_is_over(self, job_state: AsynchronousJobState) -> bool:
+        """Fail a job whose owner has had no usable token for too long; the Tapis job may still run."""
+        token_error = self._token_errors.get(job_state.job_wrapper.job_id)
+        if token_error is None:
+            return False
+        since, message = token_error
+        elapsed = self._clock() - since
+        if elapsed < self.tapis_params["tapis_token_error_grace"]:
+            return False
+        log.error("(%s) No usable Tapis token for this job's owner for %.0f seconds", job_state.job_id, elapsed)
+        self.fail_job(job_state, message=message)
+        return True
 
     def finish_job(self, job_state: JobState) -> None:
         assert isinstance(job_state, AsynchronousJobState)

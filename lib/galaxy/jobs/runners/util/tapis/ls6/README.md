@@ -76,6 +76,10 @@ runners:
         # Seconds between Tapis status checks for each job (default 30,
         # minimum 5). Every check is a Jobs API call as the job's owner.
         tapis_status_poll_interval: 30
+        # Seconds a watched job's owner may go without a usable Tapis token
+        # (refresh failing, an expired static token) before Galaxy fails the
+        # job (default 21600). Tapis outages don't count toward it.
+        tapis_token_error_grace: 21600
 ```
 
 Jobs run as Slurm BATCH jobs on compute nodes. A destination sets its queue,
