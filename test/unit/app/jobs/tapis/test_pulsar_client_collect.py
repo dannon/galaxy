@@ -207,22 +207,17 @@ def test_clean_records_success():
     assert client._clean_succeeded
 
 
-def test_resubmit_without_prior_clean_cleans_before_staging(tmp_path):
-    tapis, client = _client(resubmission_count=1)
+@pytest.mark.parametrize("resubmission_count", [0, 1])
+def test_attempt_without_prior_clean_cleans_before_staging(tmp_path, resubmission_count):
+    # Even a first attempt: a reset Galaxy database reuses job ids, and the far side
+    # ignores a launch into a directory that already holds a final status.
+    tapis, client = _client(resubmission_count=resubmission_count)
 
     client.put_file(str(tmp_path / "a.json"), "config", contents="x")
 
     assert tapis.calls[0] == ("delete", SYSTEM, JOB_DIR)
     assert [c[0] for c in tapis.calls[1:3]] == ["mkdir", "mkdir"]
     assert client._clean_succeeded
-
-
-def test_first_attempt_does_not_clean(tmp_path):
-    tapis, client = _client(resubmission_count=0)
-
-    client.put_file(str(tmp_path / "a.json"), "config", contents="x")
-
-    assert ("delete", SYSTEM, JOB_DIR) not in tapis.calls
 
 
 def test_resubmit_after_successful_clean_does_not_clean_again(tmp_path):
@@ -238,8 +233,9 @@ def test_resubmit_after_successful_clean_does_not_clean_again(tmp_path):
     "error,expected",
     [(TapisTransientError(503, "unavailable"), PulsarClientTransportError), (TapisApiError(403, "no"), TapisApiError)],
 )
-def test_resubmit_clean_failure_propagates_from_put_file(tmp_path, error, expected):
-    tapis, client = _client(FakeTapisClient(delete_error=error), resubmission_count=1)
+@pytest.mark.parametrize("resubmission_count", [0, 1])
+def test_clean_failure_propagates_from_put_file(tmp_path, error, expected, resubmission_count):
+    tapis, client = _client(FakeTapisClient(delete_error=error), resubmission_count=resubmission_count)
 
     with pytest.raises(expected):
         client.put_file(str(tmp_path / "a.json"), "config", contents="x")
