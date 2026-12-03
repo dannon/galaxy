@@ -166,3 +166,25 @@ def test_status_writer_atomic_and_tagged(tmp_path):
     assert status["tapis_job_uuid"] == "uuid-123"
     assert "out.txt" in status["outputs_directory_contents"]
     assert not list(control.glob("*.tmp"))
+
+
+def test_wrapper_surfaces_status_writer_crash(tmp_path):
+    control, wrapper = _make_job(tmp_path, submit_body="exit 0\n", status_body="echo 'BOOM traceback' >&2\n")
+    assert _run_wrapper(wrapper).returncode == 1
+    assert "BOOM traceback" in (control / pulsar_remote.WRAPPER_ERROR_FILE).read_text()
+
+
+def test_wrapper_succeeds_on_complete_with_nonzero_returncode(tmp_path):
+    _, wrapper = _make_job(
+        tmp_path,
+        submit_body="exit 0\n",
+        status_body='echo \'{"status": "complete", "returncode": 1}\' > full_status.json\n',
+    )
+    assert _run_wrapper(wrapper).returncode == 0
+
+
+def test_wrapper_fails_when_submit_missing(tmp_path):
+    control, wrapper = _make_job(tmp_path, submit_body="exit 0\n", status_body="exit 0\n")
+    (tmp_path / "venv" / "bin" / "pulsar-submit").unlink()
+    assert _run_wrapper(wrapper).returncode == 1
+    assert (control / pulsar_remote.WRAPPER_ERROR_FILE).exists()
