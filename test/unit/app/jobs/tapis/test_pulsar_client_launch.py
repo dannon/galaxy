@@ -115,7 +115,11 @@ def test_put_file_uploads_into_pulsar_job_dir(tmp_path):
 
     remote = f"{JOB_DIR}/inputs/dataset_1.dat"
     assert response == {"path": remote}
-    assert tapis.calls[:2] == [("mkdir", SYSTEM, JOB_DIR), ("mkdir", SYSTEM, f"{JOB_DIR}/inputs")]
+    assert tapis.calls[:3] == [
+        ("delete", SYSTEM, JOB_DIR),
+        ("mkdir", SYSTEM, JOB_DIR),
+        ("mkdir", SYSTEM, f"{JOB_DIR}/inputs"),
+    ]
     assert tapis.uploads[remote] == b"ACGT\n"
     assert tapis.tokens == {"user-token"}
 

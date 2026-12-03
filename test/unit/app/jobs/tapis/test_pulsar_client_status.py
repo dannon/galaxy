@@ -73,6 +73,9 @@ class FakeTapisClient:
             raise content
         return content
 
+    def files_delete(self, system_id, path, *, token):
+        self.calls.append(("delete", system_id, path))
+
     def files_mkdir(self, system_id, path, *, token):
         self.calls.append(("mkdir", system_id, path))
 
