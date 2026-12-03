@@ -18,6 +18,7 @@ from pulsar.client.exceptions import PulsarClientTransportError
 from galaxy import model
 from galaxy.jobs.job_destination import JobDestination
 from galaxy.jobs.runners import (
+    AsynchronousJobState,
     BaseJobRunner,
     ContainerRequiredException,
     pulsar as pulsar_runner,
@@ -1311,3 +1312,92 @@ def test_status_poll_waits_out_the_interval_after_a_transient_error(tmp_path):
     assert runner.check_watched_item_state(job_state) is job_state
     assert len(_status_calls(tapis)) == 1
     assert finished == []
+
+
+class FlakyStatusTapisClient(FakeTapisClient):
+    """The status read fails transiently a set number of times, then works."""
+
+    def __init__(self, failures=1, **kwds):
+        super().__init__(**kwds)
+        self.failures = failures
+
+    def get_status(self, uuid, *, token):
+        if self.failures:
+            self.failures -= 1
+            self._record(token, "get_status", uuid)
+            raise TapisTransientError(503, "service unavailable")
+        return super().get_status(uuid, token=token)
+
+
+class FlakyTokenSource(FakeTokenSource):
+    def __init__(self, failures=1):
+        super().__init__()
+        self.failures = failures
+
+    def get_user_token(self, user):
+        if self.failures:
+            self.failures -= 1
+            raise TapisTokenError(TapisTokenError.REFRESH_FAILED, "token refresh raised: timeout")
+        return super().get_user_token(user)
+
+
+def _with_complete_status_file(tapis):
+    tapis.files[f"{CONTROL_DIRECTORY}/full_status.json"] = json.dumps(
+        {"status": "complete", "tapis_job_uuid": TAPIS_UUID, "returncode": 0}
+    ).encode()
+    return tapis
+
+
+def _finishing_job_state(job_wrapper):
+    job_wrapper.app = _app()
+    job_wrapper.tool = SimpleNamespace(old_id="cat1")
+    job_state = AsynchronousJobState(
+        job_wrapper=job_wrapper, job_destination=job_wrapper.job_destination, job_id=TAPIS_UUID
+    )
+    job_state.running = True
+    return job_state
+
+
+@pytest.mark.parametrize("flaky", ["status", "token"])
+def test_finish_keeps_watching_through_a_transient_error(tmp_path, flaky):
+    tapis = _with_complete_status_file(
+        FlakyStatusTapisClient(status="FINISHED") if flaky == "status" else FakeTapisClient(status="FINISHED")
+    )
+    token_source = FlakyTokenSource() if flaky == "token" else None
+    runner, clock = _polling_runner(tapis, token_source=token_source)
+    job_wrapper = FakeJobWrapper(tmp_path)
+    job_state = _finishing_job_state(job_wrapper)
+
+    runner.finish_job(job_state)
+
+    # Tapis said the job ended; one failed read afterwards mustn't fail a job that ran.
+    assert job_wrapper.fail_calls == []
+    assert runner.monitor_queue.get_nowait() is job_state
+    # Watched again, but not polled again straight away.
+    finished = _finished(runner)
+    assert runner.check_watched_item_state(job_state) is job_state
+    assert finished == []
+    clock.now += 30
+    assert runner.check_watched_item_state(job_state) is None
+    assert finished == [job_state]
+
+
+def test_finish_hands_its_checked_client_to_pulsar(tmp_path, monkeypatch):
+    tapis = _with_complete_status_file(FakeTapisClient(status="FINISHED"))
+    tokens = FakeTokenSource()
+    runner = _runner(tapis=tapis, token_source=tokens)
+    seen = []
+
+    def finish_job(self, job_state):
+        calls_before = len(tapis.calls)
+        status = self.get_client_from_state(job_state).full_status()["status"]
+        seen.append((status, len(tapis.calls) - calls_before, len(tokens.users)))
+
+    monkeypatch.setattr(pulsar_runner.PulsarJobRunner, "finish_job", finish_job)
+    runner.finish_job(_finishing_job_state(FakeJobWrapper(tmp_path)))
+
+    # Pulsar's finish path reads the status already fetched, as the same user, with no new calls.
+    assert seen == [("complete", 0, 1)]
+    # And only for that one finish.
+    runner.get_client_from_state(_job_state(FakeJobWrapper(tmp_path)))
+    assert len(tokens.users) == 2
