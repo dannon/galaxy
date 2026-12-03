@@ -8,6 +8,7 @@ remote call goes through the Tapis Files and Jobs APIs with the user's own token
 import logging
 import os
 import posixpath
+import tempfile
 from typing import (
     Any,
     Protocol,
@@ -38,6 +39,7 @@ from galaxy.jobs.runners.util.tapis.pulsar_client import (
     TapisPulsarClientManager,
     TapisPulsarJobClient,
 )
+from galaxy.jobs.runners.util.tapis.scratch import ScratchRootResolver
 from galaxy.jobs.runners.util.tapis.systems import (
     PER_USER_SYSTEM_FAILURE,
     PerUserSystemError,
@@ -233,6 +235,20 @@ class PulsarTapisJobRunner(PulsarJobRunner):
             return
         tapis_client = TapisClient(params["tapis_base_url"], params["tapis_tenant"] or "")
         self.client_manager = TapisPulsarClientManager(tapis_client)
+        if not params["jobs_directory"]:
+            self.scratch_resolver = ScratchRootResolver(
+                tapis_client,
+                tenant=params["tapis_tenant"] or "",
+                exec_system_id=params["exec_system_id"] or "",
+                app_id=params["generic_app_id"] or "",
+                app_version=params["generic_app_version"] or "",
+                cache_path=params["scratch_cache_path"] or self._default_scratch_cache_path(),
+                jobs_subdir=params["jobs_subdir"],
+            )
+
+    def _default_scratch_cache_path(self) -> str:
+        data_dir = getattr(self.app.config, "data_dir", None) or tempfile.gettempdir()
+        return os.path.join(data_dir, "tapis_scratch_roots.json")
 
     def _user_token(self, job: model.Job) -> UserTapisToken:
         user = job.user
