@@ -487,10 +487,13 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
             elif parsed.get("tapis_job_uuid") != self._tapis_job_uuid:
                 # A resubmission reuses the job directory; an older attempt's verdict must not count.
                 full_status = self._synthesized_failure(OTHER_ATTEMPT_REASON + self._last_message_suffix())
+            elif tapis_status == TapisJobStatus.FINISHED and parsed.get("status") == "complete":
+                status = "complete"
+                full_status = parsed
+            elif tapis_status in _RECONCILED and not parsed.get("runner_state_message"):
+                full_status = self._explained_failure(tapis_status, parsed)
             else:
                 full_status = parsed
-                if tapis_status == TapisJobStatus.FINISHED and parsed.get("status") == "complete":
-                    status = "complete"
         if is_terminal(tapis_status):
             self._full_status = full_status
         return status, full_status
@@ -514,6 +517,28 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         if wrapper_error and wrapper_error.strip():
             return f"{reason}; see stderr for the wrapper output", wrapper_error.decode("utf-8", errors="replace")
         return reason + self._last_message_suffix(), None
+
+    def _explained_failure(self, tapis_status: TapisJobStatus, parsed: dict[str, Any]) -> dict[str, Any]:
+        """This attempt's own status file, plus why it doesn't count as success.
+
+        Galaxy otherwise shows only its generic remote-error message; a far side that
+        stopped short (a truncated launch file leaves Pulsar at preprocessing) has its
+        story in the wrapper output instead.
+        """
+        reason = f"Tapis job {tapis_status.value} with Pulsar status {parsed.get('status')!r}"
+        detail = None
+        wrapper_error = self._download_control_file(WRAPPER_ERROR_FILE)
+        if wrapper_error and wrapper_error.strip():
+            reason += "; see stderr for the wrapper output"
+            detail = wrapper_error.decode("utf-8", errors="replace")
+        else:
+            reason += self._last_message_suffix()
+        stderr = parsed.get("stderr") or ""
+        return {
+            **parsed,
+            "runner_state_message": reason,
+            "stderr": "\n".join(part for part in (stderr, reason, detail) if part),
+        }
 
     def _last_message_suffix(self) -> str:
         job = self._tapis.get_job(self._tapis_job_uuid, token=self._identity.token)
