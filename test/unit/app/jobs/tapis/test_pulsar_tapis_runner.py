@@ -1656,3 +1656,32 @@ def test_queue_job_resolves_the_owners_token_once(tmp_path):
     # Only while that queue_job call runs.
     runner.get_client_from_wrapper(job_wrapper)
     assert len(tokens.users) == 2
+
+
+def test_far_side_stopping_short_with_file_listings_keeps_its_reason(tmp_path):
+    # A real Pulsar status lists the job's files, which sends the failure through staging.
+    tapis = FakeTapisClient(status="FAILED")
+    tapis.files[f"{CONTROL_DIRECTORY}/full_status.json"] = json.dumps(
+        {
+            "status": "preprocessing",
+            "tapis_job_uuid": TAPIS_UUID,
+            "returncode": None,
+            "metadata_directory_contents": [],
+            "outputs_directory_contents": [],
+        }
+    ).encode()
+    tapis.files[f"{CONTROL_DIRECTORY}/wrapper_error.txt"] = (
+        b"--- submit.log ---\nJSONDecodeError: Unterminated string\n"
+    )
+    runner = _runner(tapis=tapis)
+    job_state = _job_state(FakeJobWrapper(tmp_path))
+    staged: list[Any] = []
+    runner._fail_staged_job = lambda job_state, full_status: staged.append((job_state.fail_message, full_status))
+
+    assert runner.check_watched_item_state(job_state) is None
+    function, queued_state = runner.work_queue.get_nowait()
+    function(queued_state)
+
+    ((message, full_status),) = staged
+    assert "'preprocessing'" in message
+    assert "JSONDecodeError: Unterminated string" in full_status["stderr"]
