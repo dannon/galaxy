@@ -656,3 +656,20 @@ def test_stopped_job_is_cancelled_and_finished(tmp_path):
     assert runner.check_watched_item_state(job_state) is None
     assert ("cancel", TAPIS_UUID) in tapis.calls
     assert finished == [job_state]
+
+
+def test_token_failure_fails_job_readably(tmp_path):
+    error = TapisTokenError(TapisTokenError.NO_LINKED_IDENTITY, "no Tapis identity for alice@example.org")
+    job_wrapper: Any = FakeJobWrapper(tmp_path, state=model.Job.states.QUEUED)
+    job_wrapper.app = _app()
+    job_wrapper.tool = SimpleNamespace(old_id="cat1")
+    job_wrapper.job.job_runner_external_id = None
+    tapis = FakeTapisClient()
+    runner = _runner(tapis=tapis, token_source=FakeTokenSource(error))
+
+    runner.queue_job(job_wrapper)
+
+    # Straight to the user, not the generic "Job failed" fail_job would show.
+    assert job_wrapper.fail_calls == [((str(error),), {})]
+    assert runner.work_queue.empty()
+    assert tapis.calls == []
