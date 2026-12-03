@@ -60,7 +60,10 @@ from galaxy.tool_util.deps.container_classes import (
     preprocess_volumes,
 )
 from galaxy.tool_util.deps.container_volumes import DockerVolume
-from galaxy.util import specs
+from galaxy.util import (
+    asbool,
+    specs,
+)
 
 if TYPE_CHECKING:
     from galaxy.app import GalaxyManagerApplication
@@ -130,36 +133,42 @@ def _is_under(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(prefix.rstrip("/") + "/")
 
 
-def unreachable_container_paths(
-    container: Container, job_directory: str | None, compute_environment: "ComputeEnvironment | None" = None
-) -> list[str]:
-    """Host paths the container would bind (or load its image from) that the execution system can't have.
+def _unreachable(path: str, prefixes: list[str]) -> str | None:
+    normalized = posixpath.normpath(path)
+    return None if any(_is_under(normalized, prefix) for prefix in prefixes) else normalized
+
+
+def unreachable_container_binds(container: Container, job_directory: str | None) -> list[str]:
+    """Bind sources the execution system can't have.
 
     Galaxy builds the container command for the far side, but its default volumes
     include Galaxy-host directories such as ``tool_data_path``.
     """
-    paths = []
-    if isinstance(container, HasDockerLikeVolumes):
-        # The same expansion containerize_command does, so these are the binds the job gets.
-        volumes = container._expand_volume_str(container.prop("volumes", "$defaults"))
-        for volume in preprocess_volumes(volumes, container.container_type):
-            host_path = DockerVolume.from_str(volume).host_path
-            # Variables Galaxy doesn't know are left for the job's shell to fill in.
-            if host_path and not host_path.startswith("$"):
-                paths.append(host_path)
-    if container.image_identifier_is_path:
-        # PulsarJobRunner applies a destination's container path rewrite after this check runs.
-        image = container.container_id
-        if compute_environment is not None:
-            image = compute_environment.container_path_rewrite(image) or image
-        paths.append(image)
+    if not isinstance(container, HasDockerLikeVolumes):
+        return []
     prefixes = _allowed_bind_prefixes(container, job_directory)
     unreachable = []
-    for path in paths:
-        normalized = posixpath.normpath(path)
-        if not any(_is_under(normalized, prefix) for prefix in prefixes):
-            unreachable.append(normalized)
+    # The same expansion containerize_command does, so these are the binds the job gets.
+    volumes = container._expand_volume_str(container.prop("volumes", "$defaults"))
+    for volume in preprocess_volumes(volumes, container.container_type):
+        host_path = DockerVolume.from_str(volume).host_path
+        # Variables Galaxy doesn't know are left for the job's shell to fill in.
+        if host_path and not host_path.startswith("$") and (path := _unreachable(host_path, prefixes)):
+            unreachable.append(path)
     return unreachable
+
+
+def unreachable_container_image(
+    container: Container, job_directory: str | None, compute_environment: "ComputeEnvironment | None" = None
+) -> str | None:
+    """The image path, when the image is a file the execution system can't have."""
+    if not container.image_identifier_is_path:
+        return None
+    # PulsarJobRunner applies a destination's container path rewrite after this check runs.
+    image = container.container_id
+    if compute_environment is not None:
+        image = compute_environment.container_path_rewrite(image) or image
+    return _unreachable(image, _allowed_bind_prefixes(container, job_directory))
 
 
 class PulsarTapisJobRunner(PulsarJobRunner):
@@ -367,14 +376,18 @@ class PulsarTapisJobRunner(PulsarJobRunner):
             compute_tmp_directory=compute_tmp_directory,
             compute_environment=compute_environment,
         )
-        if container is not None:
-            unreachable = unreachable_container_paths(container, compute_job_directory, compute_environment)
-            if unreachable:
-                # PulsarJobRunner fails the job with this text, so the user sees it.
-                raise ContainerRequiredException(
-                    "container binds reference paths that don't exist on the execution system: "
-                    + ", ".join(unreachable)
-                )
+        # With remote container handling, launch() refuses the job with a message naming the setting.
+        if container is None or asbool(job_wrapper.job_destination.params.get("remote_container_handling")):
+            return container
+        # PulsarJobRunner fails the job with these messages, so the user sees them.
+        image = unreachable_container_image(container, compute_job_directory, compute_environment)
+        if image:
+            raise ContainerRequiredException(f"the container image path doesn't exist on the execution system: {image}")
+        binds = unreachable_container_binds(container, compute_job_directory)
+        if binds:
+            raise ContainerRequiredException(
+                "container binds reference paths that don't exist on the execution system: " + ", ".join(binds)
+            )
         return container
 
     def _client_params(self, job_destination_params: dict[str, Any]) -> dict[str, Any]:
