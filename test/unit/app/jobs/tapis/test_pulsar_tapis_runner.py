@@ -1,5 +1,6 @@
 """The Pulsar runner over Tapis: params, per-user identity, and the paths that build clients."""
 
+import base64
 import json
 import logging
 import queue
@@ -289,6 +290,35 @@ def test_oidc_token_source_needs_a_tenant_and_oidc(tmp_path):
         runner.get_client_from_wrapper(FakeJobWrapper(tmp_path))
 
 
+def _unsigned_jwt(claims):
+    def segment(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+    return f"{segment({'alg': 'none'})}.{segment(claims)}.sig"
+
+
+def test_static_token_map_identity_reaches_the_client(tmp_path):
+    access_token = _unsigned_jwt({"tapis/username": USERNAME, "tapis/tenant_id": "cfde"})
+    token_map = json.dumps({EMAIL: {"access_token": access_token, "tapis_username": USERNAME}})
+    runner: Any = PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, "token_map": token_map})
+    runner.client_manager = TapisPulsarClientManager(cast(Any, FakeTapisClient()))
+
+    client = runner.get_client_from_wrapper(FakeJobWrapper(tmp_path))
+
+    assert client._identity.token == access_token
+    assert client._identity.username == USERNAME
+    assert client._identity.jobs_directory == JOBS_DIRECTORY
+
+
+def test_static_token_map_rejects_a_token_for_someone_else(tmp_path):
+    access_token = _unsigned_jwt({"tapis/username": "mallory"})
+    token_map = json.dumps({EMAIL: {"access_token": access_token, "tapis_username": USERNAME}})
+    runner: Any = PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, "token_map": token_map})
+    runner.client_manager = TapisPulsarClientManager(cast(Any, FakeTapisClient()))
+    with pytest.raises(TapisTokenError, match=TapisTokenError.IDENTITY_MISMATCH):
+        runner.get_client_from_wrapper(FakeJobWrapper(tmp_path))
+
+
 def test_client_gets_identity_and_jobs_directory(tmp_path):
     destination = {"tapis_job_params": {"maxMinutes": 10}}
     job_wrapper = FakeJobWrapper(tmp_path, destination)
@@ -429,8 +459,10 @@ def test_client_from_state_uses_external_id(tmp_path):
         (TapisTransientError(503, "service unavailable"), None),
         (None, TapisTokenError("scratch_unresolved", "probe job failed")),
         (None, TapisTransientError(0, "connection reset")),
+        (None, OSError("scratch cache is unreadable")),
+        (None, TapisApiError(403, "forbidden")),
     ],
-    ids=["token", "token-transient", "resolver", "resolver-transient"],
+    ids=["token", "token-transient", "resolver", "resolver-transient", "resolver-oserror", "resolver-api-error"],
 )
 def test_client_from_state_token_error_is_transport_error(tmp_path, token_error, resolver_error):
     runner = _runner(
@@ -444,6 +476,14 @@ def test_client_from_state_token_error_is_transport_error(tmp_path, token_error,
     finished = _finished(runner)
     assert runner.check_watched_item_state(job_state) is job_state
     assert finished == []
+
+
+def test_resolver_error_text_never_carries_the_token(tmp_path):
+    runner = _runner(resolver=FakeResolver(ValueError(f"bad response for {TOKEN}")), jobs_directory=None)
+    with pytest.raises(PulsarClientTransportError) as exc_info:
+        runner.get_client_from_state(_job_state(FakeJobWrapper(tmp_path)))
+    assert "scratch_unresolved" in str(exc_info.value)
+    assert TOKEN not in str(exc_info.value)
 
 
 def test_client_from_state_config_error_is_logged_and_finishes(tmp_path, caplog):
@@ -480,18 +520,21 @@ def test_stop_job_without_external_id_does_nothing(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "token_error,cancel_error",
+    "token_error,cancel_error,level",
     [
-        (TapisTokenError(TapisTokenError.NO_LINKED_IDENTITY, "no Tapis identity"), None),
-        (None, TapisApiError(400, "job is already in a terminal state")),
-        (None, TapisTransientError(503, "service unavailable")),
+        (TapisTokenError(TapisTokenError.NO_LINKED_IDENTITY, "no Tapis identity"), None, logging.WARNING),
+        (None, TapisApiError(400, "job is already in a terminal state"), logging.WARNING),
+        (None, TapisTransientError(503, "service unavailable"), logging.ERROR),
+        (TapisTransientError(503, "service unavailable"), None, logging.ERROR),
     ],
-    ids=["token", "terminal", "transient"],
+    ids=["token", "terminal", "transient", "token-transient"],
 )
-def test_stop_job_failures_are_logged_not_raised(tmp_path, caplog, token_error, cancel_error):
+def test_stop_job_failures_are_logged_not_raised(tmp_path, caplog, token_error, cancel_error, level):
     runner = _runner(tapis=FakeTapisClient(cancel_error=cancel_error), token_source=FakeTokenSource(token_error))
     with caplog.at_level(logging.WARNING):
         runner.stop_job(FakeJobWrapper(tmp_path))
+    (record,) = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert record.levelno == level
     assert TAPIS_UUID in caplog.text
     assert TOKEN not in caplog.text
 
@@ -513,13 +556,29 @@ def test_fail_job_after_failed_status_does_not_raise(tmp_path):
     assert finished == []
 
 
-@pytest.mark.parametrize("status", ["FAILED", "RUNNING"])
-def test_stopped_job_tapis_will_not_cancel_is_finished(tmp_path, status):
-    tapis = FakeTapisClient(status=status, cancel_error=TapisApiError(400, "job is already in a terminal state"))
+def test_stopped_job_tapis_will_not_cancel_is_finished_once_over(tmp_path):
+    tapis = FakeTapisClient(status="FAILED", cancel_error=TapisApiError(400, "job is already in a terminal state"))
     runner = _runner(tapis=tapis)
     finished = _finished(runner)
     job_state = _job_state(FakeJobWrapper(tmp_path, state=model.Job.states.STOPPED))
 
+    assert runner.check_watched_item_state(job_state) is None
+    assert finished == [job_state]
+
+
+def test_stopped_job_tapis_will_not_cancel_while_running_stays_watched(tmp_path, caplog):
+    tapis = FakeTapisClient(status="RUNNING", cancel_error=TapisApiError(403, "forbidden"))
+    runner = _runner(tapis=tapis)
+    finished = _finished(runner)
+    job_state = _job_state(FakeJobWrapper(tmp_path, state=model.Job.states.STOPPED))
+
+    with caplog.at_level(logging.ERROR):
+        assert runner.check_watched_item_state(job_state) is job_state
+    assert finished == []
+    assert "will retry" in caplog.text
+
+    # Once Tapis reports the job over, the next poll finishes it.
+    tapis.status = "FAILED"
     assert runner.check_watched_item_state(job_state) is None
     assert finished == [job_state]
 

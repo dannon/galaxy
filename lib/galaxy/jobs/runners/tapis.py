@@ -28,10 +28,7 @@ from datetime import (
     UTC,
 )
 from enum import Enum
-from typing import (
-    Any,
-    cast,
-)
+from typing import Any
 
 from galaxy import model
 from galaxy.job_execution.output_collect import default_exit_code_file
@@ -83,7 +80,9 @@ from galaxy.jobs.runners.util.tapis.states import (
 )
 from galaxy.jobs.runners.util.tapis.tokens import (
     _expiry_from_claims,
+    load_token_map,
     OIDCTokenSource,
+    RunnerTrans,
     ServiceTapisToken,
     ServiceTokenSource,
     StaticMapTokenSource,
@@ -598,7 +597,7 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
         self._static_token_source = None
         if self._token_source_kind == "static":
             self._static_token_source = StaticMapTokenSource(
-                self._load_token_map(rp["token_map"]), user_key=rp["token_map_user_key"]
+                load_token_map(rp["token_map"]), user_key=rp["token_map_user_key"]
             )
 
         self.service_token_source = None
@@ -617,15 +616,6 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
         log.debug("%s initialized (tenant=%s, dry_run=%s)", self.runner_name, self.tenant, self.dry_run)
 
     # -- helpers ----------------------------------------------------------
-
-    @staticmethod
-    def _load_token_map(value: str | None) -> dict[str, Any]:
-        if not value:
-            return {}
-        if os.path.exists(value):
-            with open(value) as fh:
-                return cast(dict[str, Any], json.load(fh))
-        return cast(dict[str, Any], json.loads(value))
 
     def _get_user_token(self, job: Any) -> UserTapisToken:
         """Resolve the owning user's Tapis token (typed UserTapisToken)."""
@@ -647,10 +637,10 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
         )
         return source.get_user_token(user)
 
-    def _build_trans_for(self, job: Any) -> _ProxyTrans:
+    def _build_trans_for(self, job: Any) -> RunnerTrans:
         # Minimal proxy so OIDCTokenSource can reach the app + sa_session.
         # TODO(oidc): confirm the exact attributes AuthnzManager needs.
-        trans = _ProxyTrans(app=self.app, sa_session=self.sa_session, user=getattr(job, "user", None))
+        trans = RunnerTrans(app=self.app, sa_session=self.sa_session, user=getattr(job, "user", None))
         return trans
 
     def _require_per_user_systems(self, user_token: UserTapisToken) -> None:
@@ -1508,19 +1498,6 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
             if found:
                 return found
         return None
-
-
-class _ProxyTrans:
-    """Minimal transaction-shaped object for the OIDC token source.
-
-    TODO(oidc): validate the required surface against AuthnzManager on a live
-    deployment; a runner thread has no real web transaction.
-    """
-
-    def __init__(self, *, app: Any, sa_session: Any, user: Any) -> None:
-        self.app = app
-        self.sa_session = sa_session
-        self.user = user
 
 
 def _within(path: str, directory: str) -> bool:

@@ -33,6 +33,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import os
 from dataclasses import dataclass
 from datetime import (
     datetime,
@@ -304,6 +305,29 @@ class OIDCTokenSource:
                 f"{self._provider!r} token is expired or has no expiry and could not be refreshed",
             )
         return UserTapisToken(access_token=access_token, tapis_username=tapis_username, expires_at=expires_at)
+
+
+def load_token_map(value: str | None) -> dict[str, Any]:
+    """A :class:`StaticMapTokenSource` mapping from a JSON file path or inline JSON."""
+    if not value:
+        return {}
+    if os.path.exists(value):
+        with open(value) as fh:
+            return cast(dict[str, Any], json.load(fh))
+    return cast(dict[str, Any], json.loads(value))
+
+
+class RunnerTrans:
+    """Minimal transaction-shaped object for the OIDC token source.
+
+    TODO(oidc): validate the required surface against AuthnzManager on a live
+    deployment; a runner thread has no real web transaction.
+    """
+
+    def __init__(self, *, app: Any, sa_session: Any, user: Any) -> None:
+        self.app = app
+        self.sa_session = sa_session
+        self.user = user
 
 
 class ServiceTokenSource:
