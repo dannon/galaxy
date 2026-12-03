@@ -1720,3 +1720,18 @@ def test_cancel_retry_error_does_not_stop_polling(tmp_path, caplog):
         runner.check_watched_items()
     assert len(_status_calls(tapis)) == 1
     assert "database went away" in caplog.text
+
+
+@pytest.mark.parametrize("expires_at,expired", [("2001-01-01T00:00:00Z", True), ("2999-01-01T00:00:00+00:00", False)])
+def test_static_token_map_expiry_strings_are_read(tmp_path, expires_at, expired):
+    access_token = _unsigned_jwt({"tapis/username": USERNAME})
+    token_map = json.dumps(
+        {EMAIL: {"access_token": access_token, "tapis_username": USERNAME, "expires_at": expires_at}}
+    )
+    runner: Any = PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, "token_map": token_map})
+    runner.client_manager = TapisPulsarClientManager(cast(Any, FakeTapisClient()))
+    if expired:
+        with pytest.raises(TapisTokenError, match="expired"):
+            runner.get_client_from_wrapper(FakeJobWrapper(tmp_path))
+    else:
+        assert runner.get_client_from_wrapper(FakeJobWrapper(tmp_path))._identity.token == access_token
