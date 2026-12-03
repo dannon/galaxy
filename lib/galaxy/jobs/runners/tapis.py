@@ -508,10 +508,9 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
             # opt-in so that can't happen by accident.
             experimental_live_submit=dict(map=asbool, default=False),
             # Before resubmitting a job whose working dir still carries a
-            # submit marker, ask Tapis whether it already has one. Escape
-            # hatch because the tags search operator is not yet verified
-            # against a live tenant (see client.search_jobs_by_tag); if it
-            # turns out wrong, every recovered job would fail closed.
+            # submit marker, ask Tapis whether it already has one. An escape
+            # hatch: if the tag search (client.search_jobs_by_tag) fails,
+            # every recovered job fails closed.
             adopt_orphaned_submissions=dict(map=asbool, default=True),
         )
         kwargs.setdefault("runner_param_specs", {})

@@ -80,9 +80,8 @@ def _matching_uuids(records: Any, manifest: TapisJobManifest) -> list[str]:
 
     Requires *both* tags: searching by the job tag alone returns every attempt,
     and adopting a different attempt's job would be wrong. Client-side filtering
-    also makes us robust to a loose server-side tag search (the exact Tapis
-    ``/v3/jobs/search`` tag query syntax is not pinned down -- see the module
-    TODO), and to duplicate records for one uuid.
+    also guards against a looser server-side tag match than the exact list
+    membership cfde does today, and against duplicate records for one uuid.
     """
     want_job = job_tag(manifest.galaxy_job_id)
     want_attempt = attempt_tag(manifest.attempt)
@@ -113,8 +112,9 @@ def reconcile_job(client: Any, manifest: TapisJobManifest, service_token: Any) -
     job via ``/v3/jobs/search`` by tag. Monitoring another user's job needs a
     JOB_HISTORY share or tenant admin (design doc: "Monitoring authorization");
     whether tag *search* is likewise gated is a Phase-0 probe ("Tag-search
-    probe"). If it is gated, reconciliation must run with the owner token while
-    it is still valid, or via an admin-scoped service identity.
+    probe"). ``search_jobs_by_tag`` asks for ``listType=MY_JOBS``, the caller's
+    own jobs, so with a service token it may need SHARED_JOBS or ALL_JOBS
+    instead; or reconciliation runs with the owner token while it is valid.
     """
     if manifest.tapis_job_uuid:
         return manifest.tapis_job_uuid

@@ -174,11 +174,23 @@ def test_search_jobs_by_tag():
 
     assert client.search_jobs_by_tag("galaxy-job:5", token=TOKEN) == hits
     call = session.last
-    assert call["method"] == "post"
+    # The form cfde accepts; it rejects the POST condition-list form.
+    assert call["method"] == "get"
     assert call["url"] == f"{BASE}/v3/jobs/search"
-    # POST search with an SQL-like condition list (exact tag operator is a
-    # live-tenant TODO in the client); the search targets the tag value.
-    assert call["json"] == {"search": ["tags.in.galaxy-job:5"]}
+    assert call["params"] == {
+        "tags.in": "galaxy-job:5",
+        "listType": "MY_JOBS",
+        "select": "uuid,name,status,tags,created",
+    }
+    assert "json" not in call
+    assert call["headers"]["X-Tapis-Token"] == TOKEN
+
+
+def test_search_jobs_by_tag_url_encodes_the_tag():
+    prepared = requests.Request(
+        "GET", f"{BASE}/v3/jobs/search", params={"tags.in": "galaxy-job:5", "listType": "MY_JOBS"}
+    ).prepare()
+    assert prepared.url == f"{BASE}/v3/jobs/search?tags.in=galaxy-job%3A5&listType=MY_JOBS"
 
 
 def test_search_jobs_by_tag_propagates_error_rather_than_faking_no_match():
