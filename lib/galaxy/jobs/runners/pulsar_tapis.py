@@ -264,6 +264,10 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         )
 
     def queue_job(self, job_wrapper: "MinimalJobWrapper") -> None:
+        if job_wrapper.get_state() != model.Job.states.QUEUED:
+            # As prepare_job's guard: a deleted job must not be adopted, nor Tapis asked about it.
+            super().queue_job(job_wrapper)
+            return
         job = job_wrapper.get_job()
         try:
             identity = self._tapis_identity(job)

@@ -1011,6 +1011,25 @@ def test_orphan_check_skipped_for_a_recorded_job(tmp_path):
     assert [call for call in tapis.calls if call[0] != "get_system"] == []
 
 
+@pytest.mark.parametrize("state", [model.Job.states.DELETED, model.Job.states.NEW])
+def test_orphan_check_only_for_a_queued_job(tmp_path, state):
+    tapis = _orphaned({ORPHAN_UUID: _tapis_job()})
+    tokens = FakeTokenSource()
+    runner = _runner(tapis=tapis, token_source=tokens)
+    prepared = _record_prepared_jobs(runner)
+    job_wrapper = _queued_job_wrapper(tmp_path)
+    job_wrapper.state = state
+    persisted = _record_persisted(job_wrapper)
+
+    runner.queue_job(job_wrapper)
+
+    # Left to PulsarJobRunner as it always was; a deleted job is never adopted.
+    assert prepared == [job_wrapper]
+    assert persisted == []
+    assert runner.monitor_queue.empty()
+    assert tapis.calls == [] and tokens.users == []
+
+
 @pytest.mark.parametrize(
     "search_error",
     [TapisTransientError(503, "service unavailable"), TapisApiError(400, "bad search")],
