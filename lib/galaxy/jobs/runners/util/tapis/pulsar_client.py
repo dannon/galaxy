@@ -88,6 +88,14 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 
+class PulsarOutputNotFound(Exception):
+    """A declared output isn't on the execution system.
+
+    Deliberately neither ``OSError`` nor a transport error: Pulsar's finish_job treats
+    those as infrastructure failures, but a missing work-directory output is tolerated.
+    """
+
+
 def tapis_to_pulsar_status(status: TapisJobStatus) -> str:
     return _PULSAR_STATUS[status]
 
@@ -170,6 +178,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         self.tapis_job_params: dict[str, Any] = dict(params.get("tapis_job_params") or {})
         self._made_directories: set[str] = set()
         self._full_status: dict[str, Any] | None = None
+        self._clean_succeeded = False
 
     def default_staging_directory(self, destination_params: dict[str, Any]) -> None:
         # The identity's jobs_directory (set by the manager) is the only staging location.
@@ -185,8 +194,16 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
 
     def _ensure_directory(self, path: str) -> None:
         if path not in self._made_directories:
+            if path == self._job_dir:
+                self._clean_resubmitted_attempt()
             self._tapis.files_mkdir(self.exec_system_id, path, token=self._identity.token)
             self._made_directories.add(path)
+
+    def _clean_resubmitted_attempt(self) -> None:
+        """Galaxy's own clean() before a resubmission swallows errors; stale state must not survive one."""
+        resubmission_count = int_or_none(self.destination_params.get("resubmission_count")) or 0
+        if resubmission_count > 0 and not self._clean_succeeded:
+            self.clean()
 
     @_transport_errors
     def put_file(
@@ -278,6 +295,36 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         uuid = str(uuid)
         log.info("Submitted Tapis job %s for Pulsar job %s", uuid, self.job_id)
         return ExternalId(uuid)
+
+    @_transport_errors
+    def fetch_output(
+        self, path: str, name: str | None, working_directory: str, action_type: str, output_type: str
+    ) -> None:
+        # name is None for primary outputs; extra files arrive one call each, with no listing.
+        name = name or os.path.basename(path)
+        if posixpath.isabs(name) or posixpath.normpath(name).split("/")[0] == "..":
+            raise ValueError(f"Refusing to fetch output {name!r}: it is outside its directory")
+        remote = self.job_directory.calculate_path(name, output_type)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            self._tapis.files_download_to(self.exec_system_id, remote, path, token=self._identity.token)
+        except TapisTransientError:
+            raise
+        except TapisApiError as exc:
+            if exc.status == 404:
+                raise PulsarOutputNotFound(f"Output {name!r} is not in the Pulsar job directory") from exc
+            raise
+
+    @_transport_errors
+    def kill(self) -> None:
+        if not self.external_id:
+            return
+        self._tapis.cancel_job(self._tapis_job_uuid, token=self._identity.token)
+
+    @_transport_errors
+    def clean(self) -> None:
+        self._tapis.files_delete(self.exec_system_id, self._job_dir, token=self._identity.token)
+        self._clean_succeeded = True
 
     @_transport_errors
     def get_status(self) -> str:
