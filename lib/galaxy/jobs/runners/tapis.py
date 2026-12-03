@@ -77,6 +77,7 @@ from galaxy.jobs.runners.util.tapis.states import (
     TerminalRoute,
 )
 from galaxy.jobs.runners.util.tapis.tokens import (
+    _expiry_from_claims,
     OIDCTokenSource,
     ServiceTapisToken,
     ServiceTokenSource,
@@ -136,6 +137,13 @@ def _posix_join(base: str, *parts: str) -> str:
         if seg:
             out = f"{out}/{seg}"
     return out
+
+
+def _read_static_token(value: str) -> tuple[str, datetime | None]:
+    if os.path.exists(value):
+        with open(value) as fh:
+            value = fh.read().strip()
+    return value, _expiry_from_claims(value)
 
 
 def build_remote_layout(
@@ -526,6 +534,10 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
             service_client_id=dict(map=str, default=None),
             service_client_secret=dict(map=str, default=None),
             service_username=dict(map=str, default=None),
+            # Dev only: a fixed access token (inline or a file path) used as the
+            # service identity when no client credentials exist. With a single
+            # user this is that user's own token.
+            service_token=dict(map=str, default=None),
             generic_app_id=dict(map=str, default=None),
             generic_app_version=dict(map=str, default=None),
             remote_job_root_template=dict(map=str, default=None),
@@ -613,6 +625,9 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
             self.service_token_source = ServiceTokenSource(
                 lambda: self.client.client_credentials_token(client_id, client_secret)
             )
+        elif rp["service_token"]:
+            static_service_token = rp["service_token"]
+            self.service_token_source = ServiceTokenSource(lambda: _read_static_token(static_service_token))
 
         # NOTE: no self.start() here -- DefaultJobDispatcher.start() calls
         # runner.start() (galaxy/jobs/handler.py:1224). Starting in __init__
