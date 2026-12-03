@@ -1156,3 +1156,11 @@ def test_scratch_cache_path_defaults_under_galaxy_data_dir(tmp_path):
 
     assert runner.scratch_resolver is not None
     assert runner.scratch_resolver._cache_path == str(tmp_path / "tapis_scratch_roots.json")
+
+
+def test_jobs_directory_uses_the_normalized_jobs_subdir(tmp_path):
+    runner = _runner(resolver=FakeResolver(), jobs_directory=None, jobs_subdir="/galaxy/pulsar/")
+
+    client = runner.get_client_from_wrapper(FakeJobWrapper(tmp_path))
+
+    assert client._identity.jobs_directory == f"{SCRATCH}/galaxy/pulsar"
