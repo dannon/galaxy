@@ -998,6 +998,45 @@ def test_orphan_check_submits_when_nothing_live_was_launched(tmp_path, jobs, lau
         assert not [call for call in tapis.calls if call[0] == "search"]
 
 
+@pytest.mark.parametrize(
+    "job",
+    [_tapis_job(attempt=1), _tapis_job(exec_dir="/scratch/07/alice/other-galaxy/7/_tapis")],
+    ids=["other-attempt", "other-directory"],
+)
+def test_live_job_left_unadopted_is_logged(tmp_path, caplog, job):
+    runner = _runner(tapis=_orphaned({ORPHAN_UUID: job}))
+    _record_prepared_jobs(runner)
+
+    with caplog.at_level(logging.WARNING):
+        runner.queue_job(_queued_job_wrapper(tmp_path))
+
+    # Something live carries this job's tag; an admin should hear about it before it's resubmitted.
+    (record,) = [record for record in caplog.records if ORPHAN_UUID in record.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert TOKEN not in caplog.text
+
+
+def test_live_job_left_alone_when_terminal_is_not_logged(tmp_path, caplog):
+    runner = _runner(tapis=_orphaned({ORPHAN_UUID: _tapis_job("FAILED", attempt=1)}))
+    _record_prepared_jobs(runner)
+    with caplog.at_level(logging.WARNING):
+        runner.queue_job(_queued_job_wrapper(tmp_path))
+    assert ORPHAN_UUID not in caplog.text
+
+
+@pytest.mark.parametrize("exec_dir", [f"{CONTROL_DIRECTORY}/", f"{JOBS_DIRECTORY}//{GALAXY_JOB_ID}/./_tapis"])
+def test_orphan_directory_compared_normalized(tmp_path, exec_dir):
+    runner = _runner(tapis=_orphaned({ORPHAN_UUID: _tapis_job(exec_dir=exec_dir)}))
+    prepared = _record_prepared_jobs(runner)
+    job_wrapper = _queued_job_wrapper(tmp_path)
+    persisted = _record_persisted(job_wrapper)
+
+    runner.queue_job(job_wrapper)
+
+    assert prepared == []
+    assert [external_id for _, external_id in persisted] == [ORPHAN_UUID]
+
+
 def test_orphan_check_skipped_for_a_recorded_job(tmp_path):
     tapis = _orphaned({ORPHAN_UUID: _tapis_job()})
     runner = _runner(tapis=tapis)
