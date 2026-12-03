@@ -7,12 +7,15 @@ the job, files and permission surface the runner depends on.
 """
 
 import json
+import os
 
 import pytest
+import requests
 
 from galaxy.jobs.runners.util.tapis.client import (
     TapisApiError,
     TapisClient,
+    TapisTransientError,
 )
 
 BASE = "https://cfde.tapis.io"
@@ -21,8 +24,9 @@ TOKEN = "user-token-abc"
 
 
 class FakeResponse:
-    def __init__(self, status_code=200, json_body=None, content=b"", text=None):
+    def __init__(self, status_code=200, json_body=None, content=b"", text=None, chunks=None):
         self.status_code = status_code
+        self._chunks = chunks
         self._json = json_body
         self.content = content
         if text is not None:
@@ -31,6 +35,15 @@ class FakeResponse:
             self.text = json.dumps(json_body)
         else:
             self.text = ""
+
+    def iter_content(self, chunk_size=None):
+        for chunk in self._chunks or []:
+            if isinstance(chunk, Exception):
+                raise chunk
+            yield chunk
+
+    def close(self):
+        pass
 
     def json(self):
         if self._json is None:
@@ -387,3 +400,135 @@ def test_files_list_refuses_to_return_a_silently_partial_listing():
     client, _ = make_client(handler=handler)
     with pytest.raises(TapisApiError, match="partial directory listing"):
         client.files_list("sys", "d", token=TOKEN, page_size=4, max_entries=8)
+
+
+# -- streaming files + transient classification ---------------------------
+
+
+def test_files_delete_ok_and_404():
+    client, session = make_client(default=FakeResponse(200, {"status": "success"}))
+    assert client.files_delete("cwic-store", "jobs/5-0/old.dat", token=TOKEN) is None
+    assert session.last["method"] == "delete"
+    assert session.last["url"] == f"{BASE}/v3/files/ops/cwic-store/jobs/5-0/old.dat"
+    assert session.last["headers"]["X-Tapis-Token"] == TOKEN
+
+    client, _ = make_client(default=FakeResponse(404, {"message": "not found"}))
+    assert client.files_delete("cwic-store", "gone", token=TOKEN) is None
+
+    client, _ = make_client(default=FakeResponse(403, {"message": "nope"}))
+    with pytest.raises(TapisApiError) as exc:
+        client.files_delete("cwic-store", "x", token=TOKEN)
+    assert not isinstance(exc.value, TapisTransientError)
+
+
+def test_files_download_to_streams_and_is_atomic(tmp_path):
+    target = str(tmp_path / "out.dat")
+    client, session = make_client(default=FakeResponse(200, chunks=[b"aaa", b"bbb", b"ccc"]))
+
+    client.files_download_to("cwic-store", "archive/out.dat", target, token=TOKEN)
+
+    assert open(target, "rb").read() == b"aaabbbccc"
+    assert not os.path.exists(target + ".part")
+    assert session.last["url"] == f"{BASE}/v3/files/content/cwic-store/archive/out.dat"
+    assert session.last["stream"] is True
+
+    # A mid-stream failure must leave nothing at the destination.
+    broken = str(tmp_path / "broken.dat")
+    client, _ = make_client(
+        default=FakeResponse(200, chunks=[b"aaa", requests.exceptions.ChunkedEncodingError("cut")]),
+    )
+    with pytest.raises(TapisTransientError):
+        client.files_download_to("cwic-store", "p", broken, token=TOKEN, retries=0, sleep=lambda s: None)
+    assert not os.path.exists(broken)
+    assert not os.path.exists(broken + ".part")
+
+
+def test_files_download_to_retries_transient(tmp_path):
+    target = str(tmp_path / "out.dat")
+    responses = [
+        FakeResponse(503, text="busy"),
+        FakeResponse(200, chunks=[b"x", requests.exceptions.ConnectionError("reset")]),
+        FakeResponse(200, chunks=[b"he", b"llo"]),
+    ]
+    sleeps = []
+    client, session = make_client(handler=lambda m, u, k: responses.pop(0))
+
+    client.files_download_to("s", "p", target, token=TOKEN, sleep=sleeps.append)
+
+    assert open(target, "rb").read() == b"hello"
+    assert len(session.calls) == 3
+    assert len(sleeps) == 2
+
+    # Non-transient errors are not retried; exhausting retries re-raises.
+    client, session = make_client(default=FakeResponse(404, {"message": "missing"}))
+    with pytest.raises(TapisApiError):
+        client.files_download_to("s", "p", target, token=TOKEN, sleep=sleeps.append)
+    assert len(session.calls) == 1
+
+    client, session = make_client(default=FakeResponse(500, text="boom"))
+    with pytest.raises(TapisTransientError):
+        client.files_download_to("s", "p", target, token=TOKEN, retries=2, sleep=sleeps.append)
+    assert len(session.calls) == 3
+
+
+def test_files_upload_from_streams(tmp_path):
+    source = tmp_path / "in.dat"
+    source.write_bytes(b"payload-bytes")
+    seen = {}
+
+    def handler(method, url, kwargs):
+        body = kwargs["data"]
+        seen["content_type"] = kwargs["headers"]["Content-Type"]
+        seen["body"] = body.read()
+        return FakeResponse(200, {"status": "success"})
+
+    client, session = make_client(handler=handler)
+
+    client.files_upload_from("cwic-store", "jobs/5-0/in.dat", str(source), token=TOKEN)
+
+    call = session.last
+    assert call["method"] == "post"
+    assert call["url"] == f"{BASE}/v3/files/ops/cwic-store/jobs/5-0/in.dat"
+    assert call["headers"]["X-Tapis-Token"] == TOKEN
+    assert seen["content_type"].startswith("multipart/form-data")
+    assert b"payload-bytes" in seen["body"]
+    assert b'filename="in.dat"' in seen["body"]
+    assert "files" not in call
+
+
+@pytest.mark.parametrize("status", [401, 429, 500, 502, 503])
+def test_transient_status_codes_classified(status):
+    client, _ = make_client(default=FakeResponse(status, text="x"))
+    with pytest.raises(TapisTransientError) as exc:
+        client.get_status("JOB-1", token=TOKEN)
+    assert isinstance(exc.value, TapisApiError)
+    assert exc.value.status == status
+    assert TOKEN not in str(exc.value)
+
+
+@pytest.mark.parametrize("status", [400, 403, 404])
+def test_non_transient_status_codes_stay_plain(status):
+    client, _ = make_client(default=FakeResponse(status, text="x"))
+    with pytest.raises(TapisApiError) as exc:
+        client.get_status("JOB-1", token=TOKEN)
+    assert not isinstance(exc.value, TapisTransientError)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        requests.exceptions.ConnectionError("refused"),
+        requests.exceptions.Timeout("slow"),
+        requests.exceptions.ChunkedEncodingError("cut"),
+        ConnectionResetError("reset"),
+        TimeoutError("timed out"),
+    ],
+)
+def test_transient_errors_classified(error):
+    def handler(method, url, kwargs):
+        raise error
+
+    client, _ = make_client(handler=handler)
+    with pytest.raises(TapisTransientError) as exc:
+        client.files_list("s", "p", token=TOKEN)
+    assert TOKEN not in str(exc.value)

@@ -32,6 +32,10 @@ tests can pass a fake.
 from __future__ import annotations
 
 import base64
+import contextlib
+import os
+import time
+from collections.abc import Callable
 from datetime import (
     datetime,
     timedelta,
@@ -43,9 +47,18 @@ from typing import (
 )
 from urllib.parse import quote
 
+import requests
+from requests_toolbelt import MultipartEncoder
+
 from galaxy.util.requests import RetrySession
 
-__all__ = ("TapisApiError", "TapisClient")
+__all__ = ("TapisApiError", "TapisClient", "TapisTransientError")
+
+# 401 is transient because service/user tokens expire and get refreshed between
+# polls; it must not be read as a permanent failure of the job.
+_TRANSIENT_STATUSES = frozenset({401, 429})
+_TRANSPORT_ERRORS = (requests.exceptions.RequestException, ConnectionError, TimeoutError)
+_DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 
 
 class TapisApiError(Exception):
@@ -60,6 +73,14 @@ class TapisApiError(Exception):
         self.message = message
         self.body = body
         super().__init__(f"Tapis API error {status}: {message}")
+
+
+class TapisTransientError(TapisApiError):
+    """A condition that may clear on its own: 401/429/5xx, connection errors, timeouts.
+
+    Callers that must keep a Galaxy job "watched" catch this one type instead of
+    enumerating status codes. Transport failures carry ``status`` 0.
+    """
 
 
 class TapisClient:
@@ -117,6 +138,7 @@ class TapisClient:
         data: Any | None = None,
         files: Any | None = None,
         headers: dict[str, Any] | None = None,
+        stream: bool = False,
     ) -> Any:
         hdrs: dict[str, str] = dict(headers or {})
         if token is not None:
@@ -130,7 +152,13 @@ class TapisClient:
             kwargs["data"] = data
         if files is not None:
             kwargs["files"] = files
-        resp = getattr(self._get_session(), method)(self._url(path), **kwargs)
+        if stream:
+            kwargs["stream"] = True
+        try:
+            resp = getattr(self._get_session(), method)(self._url(path), **kwargs)
+        except _TRANSPORT_ERRORS as exc:
+            # Type name only: request exception text can embed the URL and headers.
+            raise TapisTransientError(0, f"transport error: {type(exc).__name__}") from exc
         self._check(resp)
         return resp
 
@@ -147,6 +175,8 @@ class TapisClient:
             body = None
         if isinstance(body, dict) and body.get("message"):
             message = body["message"]
+        if code in _TRANSIENT_STATUSES or code >= 500:
+            raise TapisTransientError(code, message, body)
         raise TapisApiError(code, message, body)
 
     @staticmethod
@@ -296,6 +326,80 @@ class TapisClient:
             token=token,
         )
         return cast(bytes, resp.content)
+
+    def files_delete(self, system_id: str, path: str, *, token: str) -> None:
+        """Delete a file or directory; already-gone (404) counts as success."""
+        try:
+            self._request(
+                "delete",
+                f"/v3/files/ops/{self._seg(system_id)}/{self._seg(path)}",
+                token=token,
+            )
+        except TapisApiError as exc:
+            if exc.status != 404:
+                raise
+
+    def files_download_to(
+        self,
+        system_id: str,
+        path: str,
+        local_path: str,
+        *,
+        token: str,
+        retries: int = 3,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        """Stream a file to ``local_path`` without holding it in memory.
+
+        Written to ``<local_path>.part`` and renamed on success, so a partial
+        download never appears at ``local_path``. Transient failures are retried
+        with exponential backoff, restarting the file from the beginning.
+        """
+        part_path = f"{local_path}.part"
+        for attempt in range(retries + 1):
+            try:
+                self._download_once(system_id, path, part_path, token)
+                os.replace(part_path, local_path)
+                return
+            except TapisTransientError:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(part_path)
+                if attempt == retries:
+                    raise
+                sleep(min(2.0**attempt, 30.0))
+
+    def _download_once(self, system_id: str, path: str, part_path: str, token: str) -> None:
+        resp = self._request(
+            "get",
+            f"/v3/files/content/{self._seg(system_id)}/{self._seg(path)}",
+            token=token,
+            stream=True,
+        )
+        try:
+            with open(part_path, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=_DOWNLOAD_CHUNK_SIZE):
+                    fh.write(chunk)
+        except _TRANSPORT_ERRORS as exc:
+            raise TapisTransientError(0, f"transport error: {type(exc).__name__}") from exc
+        finally:
+            close = getattr(resp, "close", None)
+            if close is not None:
+                close()
+
+    def files_upload_from(self, system_id: str, path: str, local_path: str, *, token: str) -> None:
+        """Streaming counterpart of :meth:`files_upload` for large local files."""
+        filename = path.rstrip("/").rsplit("/", 1)[-1] or "upload"
+        with open(local_path, "rb") as fh:
+            # MultipartEncoder reads the file lazily and sets Content-Length, so
+            # nothing is buffered whole (requests' own ``files=`` reads it all).
+            encoder = MultipartEncoder(fields={"file": (filename, fh, "application/octet-stream")})
+            self._request(
+                "post",
+                f"/v3/files/ops/{self._seg(system_id)}/{self._seg(path)}",
+                token=token,
+                data=encoder,
+                headers={"Content-Type": encoder.content_type},
+            )
 
     # -- files permissions ----------------------------------------------
 
