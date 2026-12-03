@@ -92,6 +92,7 @@ from galaxy.jobs.runners.util.tapis.tokens import (
     ServiceTokenSource,
     StaticMapTokenSource,
     TapisTokenError,
+    token_error_message,
     UserTapisToken,
 )
 from galaxy.jobs.runners.util.tapis.validate import (
@@ -455,36 +456,6 @@ class ReconcileUnavailable(RuntimeError):
     never be treated as permission to submit, or a crash between the POST and
     ``set_external_id()`` becomes a second charged job running as the user.
     """
-
-
-def token_error_message(exc: TapisTokenError) -> str:
-    """Turn a typed :class:`TapisTokenError` into an actionable user message."""
-    messages = {
-        TapisTokenError.NO_LINKED_IDENTITY: (
-            "Your Galaxy account is not linked to a TACC/Tapis identity. Link your "
-            "TACC account to run jobs on this resource."
-        ),
-        TapisTokenError.REFRESH_FAILED: (
-            "Your TACC/Tapis session has expired and could not be refreshed. Please "
-            "log in again to re-link your TACC account."
-        ),
-        TapisTokenError.NO_CREDENTIAL: (
-            "No Tapis credential is registered for you on the required system. Contact "
-            "support to register your TACC credentials."
-        ),
-        TapisTokenError.NO_TOKEN: (
-            "No Tapis access token is available for your account. Re-link your TACC account and try again."
-        ),
-        TapisTokenError.IDENTITY_MISMATCH: (
-            "Your stored TACC/Tapis session does not match the TACC account linked to your Galaxy account. "
-            "Please log out and log in again with your TACC account."
-        ),
-    }
-    base = messages.get(exc.code, "Could not obtain a Tapis access token for your account.")
-    system_id = exc.system_id
-    if system_id:
-        base = f"{base} (system: {system_id})"
-    return base
 
 
 # ---------------------------------------------------------------------------

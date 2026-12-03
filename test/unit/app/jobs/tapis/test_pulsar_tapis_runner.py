@@ -708,16 +708,34 @@ def _record_prepared_jobs(runner):
     return prepared
 
 
-def test_token_failure_fails_job_readably(tmp_path):
-    error = TapisTokenError(TapisTokenError.NO_LINKED_IDENTITY, "no Tapis identity for alice@example.org")
+@pytest.mark.parametrize(
+    "token_error,resolver_error,expected",
+    [
+        (
+            TapisTokenError(TapisTokenError.NO_LINKED_IDENTITY, "no Tapis identity for alice@example.org"),
+            None,
+            "Link your TACC account",
+        ),
+        (None, OSError("scratch cache is unreadable"), "could not find your scratch directory"),
+    ],
+    ids=["token", "scratch"],
+)
+def test_token_failure_fails_job_readably(tmp_path, token_error, resolver_error, expected):
     job_wrapper = _queued_job_wrapper(tmp_path)
     tapis = FakeTapisClient()
-    runner = _runner(tapis=tapis, token_source=FakeTokenSource(error))
+    runner = _runner(
+        tapis=tapis,
+        token_source=FakeTokenSource(token_error),
+        resolver=FakeResolver(resolver_error),
+        jobs_directory=None,
+    )
 
     runner.queue_job(job_wrapper)
 
     # Straight to the user, not the generic "Job failed" fail_job would show.
-    assert job_wrapper.fail_calls == [((str(error),), {})]
+    ((args, kwds),) = job_wrapper.fail_calls
+    assert expected in args[0]
+    assert kwds == {}
     assert runner.work_queue.empty()
     assert tapis.calls == []
 

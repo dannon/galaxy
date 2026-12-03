@@ -35,7 +35,6 @@ from galaxy.jobs.runners.tapis import (
     render_tapis_request,
     rewrite_command_paths,
     TapisJobRunner,
-    token_error_message,
     WatchAction,
 )
 from galaxy.jobs.runners.util.tapis.manifest import (
@@ -53,6 +52,7 @@ from galaxy.jobs.runners.util.tapis.request_params import (
 from galaxy.jobs.runners.util.tapis.systems import PerUserSystemError
 from galaxy.jobs.runners.util.tapis.tokens import (
     TapisTokenError,
+    token_error_message,
     UserTapisToken,
 )
 

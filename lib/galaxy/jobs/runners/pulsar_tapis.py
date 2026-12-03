@@ -51,6 +51,7 @@ from galaxy.jobs.runners.util.tapis.tokens import (
     StaticMapTokenSource,
     TapisTokenError,
     TapisTokenSource,
+    token_error_message,
     UserTapisToken,
 )
 from galaxy.tool_util.deps.container_classes import (
@@ -70,7 +71,7 @@ log = logging.getLogger(__name__)
 
 __all__ = ("PulsarTapisJobRunner",)
 
-SCRATCH_UNRESOLVED = "scratch_unresolved"
+SCRATCH_UNRESOLVED = TapisTokenError.SCRATCH_UNRESOLVED
 # Holds the galaxy package, for a far side that runs from Galaxy's own venv.
 GALAXY_LIB = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir, os.pardir))
 
@@ -267,7 +268,7 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         except TapisTokenError as exc:
             # PulsarJobRunner would fail this as a bare "Job failed"; the user can act on the reason.
             log.info("(%s) Tapis token unavailable: %s", job_wrapper.job_id, exc)
-            job_wrapper.fail(str(exc))
+            job_wrapper.fail(token_error_message(exc))
             return
         exec_system_id = self._client_params(job_wrapper.job_destination.params).get("exec_system_id")
         if exec_system_id and exec_system_id not in self._per_user_systems:
