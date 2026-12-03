@@ -79,14 +79,30 @@ class LocalTapisClient:
         return {"uuid": job.uuid}
 
     def _run(self, job: _LocalJob, wrapper_path: str, exec_dir: str) -> None:
+        try:
+            returncode = self._run_wrapper(job, wrapper_path, exec_dir)
+        except Exception as exc:
+            # A job nobody can start must still end, or Galaxy polls it as queued forever.
+            self._finish(job, TapisJobStatus.FAILED, f"could not run the wrapper: {type(exc).__name__}: {exc}")
+            return
+        if returncode is None:
+            return
+        if returncode == 0:
+            self._finish(job, TapisJobStatus.FINISHED, None)
+        else:
+            self._finish(job, TapisJobStatus.FAILED, f"wrapper exited with code {returncode}")
+
+    def _run_wrapper(self, job: _LocalJob, wrapper_path: str, exec_dir: str) -> int | None:
         env = {name: os.environ[name] for name in _INHERITED_ENV if name in os.environ}
         env["_tapisJobUUID"] = job.uuid
         env["SCRATCH"] = tempfile.gettempdir()
+        # Tapis creates the exec dir itself before running the job.
+        os.makedirs(exec_dir, exist_ok=True)
         with _JOBS_LOCK:
             if job.status != TapisJobStatus.QUEUED:
-                return
+                return None
             with open(os.path.join(exec_dir, JOB_OUTPUT_FILE), "wb") as output:
-                job.process = subprocess.Popen(
+                process = subprocess.Popen(
                     ["bash", "-c", _RUN_WITH_MODULE_STUB, wrapper_path],
                     cwd=exec_dir,
                     env=env,
@@ -95,16 +111,17 @@ class LocalTapisClient:
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
+            job.process = process
             job.status = TapisJobStatus.RUNNING
-        returncode = job.process.wait()
+        return process.wait()
+
+    @staticmethod
+    def _finish(job: _LocalJob, status: TapisJobStatus, last_message: str | None) -> None:
         with _JOBS_LOCK:
             # A cancelled job stays cancelled whatever its killed wrapper exited with.
             if not is_terminal(job.status):
-                if returncode == 0:
-                    job.status = TapisJobStatus.FINISHED
-                else:
-                    job.status = TapisJobStatus.FAILED
-                    job.last_message = f"wrapper exited with code {returncode}"
+                job.status = status
+                job.last_message = last_message
 
     def _job(self, uuid: str) -> _LocalJob:
         with _JOBS_LOCK:
@@ -138,7 +155,7 @@ class LocalTapisClient:
 
     def files_mkdir(self, system_id: str, path: str, *, token: str) -> None:
         self._check_token(token)
-        os.makedirs(self._local_path(path), mode=0o700, exist_ok=True)
+        os.makedirs(self._local_path(path), exist_ok=True)
 
     def files_upload(self, system_id: str, path: str, content: bytes, *, token: str) -> None:
         self._check_token(token)
@@ -208,12 +225,33 @@ def _kill_tree(pid: int) -> None:
     """Kill the wrapper and everything under it; Pulsar starts the tool in its own process group."""
     try:
         parent = psutil.Process(pid)
-        processes = parent.children(recursive=True) + [parent]
     except psutil.NoSuchProcess:
         return
+    # Freeze the whole tree before killing any of it: killing a child first would let the
+    # wrapper go on to its next step (the status writer) before it is killed itself.
+    processes = [parent]
+    _suspend(parent)
+    while True:
+        try:
+            descendants = parent.children(recursive=True)
+        except psutil.NoSuchProcess:
+            descendants = []
+        new = [process for process in descendants if process not in processes]
+        if not new:
+            break
+        for process in new:
+            _suspend(process)
+            processes.append(process)
     for process in processes:
         try:
             process.kill()
         except psutil.NoSuchProcess:
             pass
     psutil.wait_procs(processes, timeout=10)
+
+
+def _suspend(process: psutil.Process) -> None:
+    try:
+        process.suspend()
+    except psutil.NoSuchProcess:
+        pass
