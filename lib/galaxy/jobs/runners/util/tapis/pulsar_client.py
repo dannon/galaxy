@@ -173,14 +173,6 @@ class TapisIdentity:
     jobs_directory: str
 
 
-def archive_settings(exec_system_id: str, control_dir: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Archive fields for the submit request, plus the ``parameterSet.archiveFilter`` if one is needed."""
-    # Tapis skips the archive transfer when the archive location is the exec output dir
-    # itself. If a live job shows otherwise, archive to f"{control_dir}/archive" with
-    # {"includes": [FULL_STATUS_FILE]} instead.
-    return {"archiveSystemId": exec_system_id, "archiveSystemDir": control_dir, "archiveOnAppError": True}, None
-
-
 def merge_app_config(rendered: dict[str, Any], caller: dict[str, Any] | None) -> dict[str, Any]:
     """Overlay a destination's ``pulsar_app_config`` on the rendered per-job app config.
 
@@ -591,13 +583,10 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         }
 
     def _submit_request(self, control_dir: str, wrapper_path: str) -> dict[str, Any]:
-        archive_fields, archive_filter = archive_settings(self.exec_system_id, control_dir)
         parameter_set: dict[str, Any] = {"appArgs": [{"name": WRAPPER_APP_ARG_NAME, "arg": wrapper_path}]}
         scheduler_options = normalize_scheduler_options(self.tapis_job_params.get("schedulerOptions"))
         if scheduler_options:
             parameter_set["schedulerOptions"] = scheduler_options
-        if archive_filter:
-            parameter_set["archiveFilter"] = archive_filter
         request: dict[str, Any] = {
             "name": f"galaxy-pulsar-{self.job_id}",
             "appId": self.app_id,
@@ -608,7 +597,11 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
             "execSystemExecDir": control_dir,
             "execSystemInputDir": control_dir,
             "execSystemOutputDir": control_dir,
-            **archive_fields,
+            # Archiving onto the exec output dir itself still runs a Files copy of it
+            # (about 20 s on LS6 when measured), but nothing lands outside the job's directory.
+            "archiveSystemId": self.exec_system_id,
+            "archiveSystemDir": control_dir,
+            "archiveOnAppError": True,
             "parameterSet": parameter_set,
             "tags": self._submit_tags,
         }
