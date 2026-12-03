@@ -22,6 +22,20 @@ execution:
     pulsar_tapis_bad_venv:
       runner: pulsar_tapis
       pulsar_venv: ${bad_venv}
+    # Fails the tool, then reruns the same Galaxy job in the same Pulsar job directory.
+    pulsar_tapis_tool_error:
+      runner: pulsar_tapis
+      env:
+        - name: GX_TARGET_EXIT_CODE
+          value: "4"
+      resubmit:
+        - condition: tool_detected_failure
+          environment: pulsar_tapis_tool_ok
+    pulsar_tapis_tool_ok:
+      runner: pulsar_tapis
+      env:
+        - name: GX_TARGET_EXIT_CODE
+          value: "0"
     user_defined:
       runner: pulsar_tapis
       docker_enabled: true
@@ -31,6 +45,8 @@ execution:
 tools:
 - id: cat
   environment: pulsar_tapis_bad_venv
+- id: exit_code_from_env
+  environment: pulsar_tapis_tool_error
 - class: local
   environment: local
 - class: user_defined
