@@ -1,0 +1,273 @@
+"""Run Galaxy jobs through Pulsar with Tapis as the transport, as the job's owner.
+
+Pulsar's client side still stages, rewrites paths and collects outputs; every
+remote call goes through the Tapis Files and Jobs APIs with the user's own token
+(see ``galaxy.jobs.runners.util.tapis.pulsar_client``).
+"""
+
+import json
+import logging
+import os
+import posixpath
+from types import SimpleNamespace
+from typing import (
+    Any,
+    Protocol,
+    TYPE_CHECKING,
+)
+
+from pulsar.client.exceptions import PulsarClientTransportError
+
+from galaxy import model
+from galaxy.jobs.runners import (
+    AsynchronousJobState,
+    RunnerParams,
+)
+from galaxy.jobs.runners.pulsar import (
+    PARAMETER_SPECIFICATION_IGNORED,
+    PulsarJobRunner,
+)
+from galaxy.jobs.runners.util.tapis.client import (
+    TapisApiError,
+    TapisClient,
+    TapisTransientError,
+)
+from galaxy.jobs.runners.util.tapis.pulsar_client import (
+    TapisIdentity,
+    TapisPulsarClientManager,
+    TapisPulsarJobClient,
+)
+from galaxy.jobs.runners.util.tapis.tokens import (
+    OIDCTokenSource,
+    StaticMapTokenSource,
+    TapisTokenError,
+    TapisTokenSource,
+    UserTapisToken,
+)
+from galaxy.util import specs
+
+if TYPE_CHECKING:
+    from galaxy.app import GalaxyManagerApplication
+    from galaxy.jobs import MinimalJobWrapper
+
+log = logging.getLogger(__name__)
+
+__all__ = ("PulsarTapisJobRunner",)
+
+SCRATCH_UNRESOLVED = "scratch_unresolved"
+
+TAPIS_PARAM_SPECS: dict[str, dict[str, Any]] = dict(
+    tapis_base_url=dict(map=specs.to_str_or_none, default=None),
+    tapis_tenant=dict(map=specs.to_str_or_none, default=None),
+    token_source=dict(map=str, valid=specs.is_in("static", "oidc", "fake"), default="static"),
+    # A path to, or inline JSON of, Galaxy user -> Tapis identity; for token_source static.
+    token_map=dict(map=specs.to_str_or_none, default=None),
+    token_map_user_key=dict(map=str, default="email"),
+    oidc_provider=dict(map=str, default="tapis"),
+    exec_system_id=dict(map=specs.to_str_or_none, default=None),
+    generic_app_id=dict(map=specs.to_str_or_none, default=None),
+    generic_app_version=dict(map=specs.to_str_or_none, default=None),
+    pulsar_venv=dict(map=specs.to_str_or_none, default=None),
+    # The Pulsar staging root for every user's jobs; set, it skips the per-user scratch lookup.
+    jobs_directory=dict(map=specs.to_str_or_none, default=None),
+    jobs_subdir=dict(map=str, default="galaxy/pulsar"),
+    scratch_cache_path=dict(map=specs.to_str_or_none, default=None),
+    tapis_client=dict(map=str, valid=specs.is_in("http", "local"), default="http"),
+)
+
+# Runner param -> the destination param the client reads; a destination may set its own.
+_CLIENT_DEFAULTS = {
+    "exec_system_id": "exec_system_id",
+    "generic_app_id": "app_id",
+    "generic_app_version": "app_version",
+    "pulsar_venv": "pulsar_venv",
+}
+
+
+class ScratchResolver(Protocol):
+    def resolve(self, tapis_username: str, token: UserTapisToken) -> str: ...
+
+
+def _load_token_map(value: str | None) -> dict[str, Any]:
+    if not value:
+        return {}
+    if os.path.exists(value):
+        with open(value) as fh:
+            return dict(json.load(fh))
+    return dict(json.loads(value))
+
+
+class PulsarTapisJobRunner(PulsarJobRunner):
+    """Pulsar runner whose client stages, launches and polls through Tapis as the job's owner."""
+
+    runner_name = "PulsarTapisRunner"
+    use_mq = False
+    poll = True
+
+    destination_defaults = dict(
+        default_file_action="transfer",
+        rewrite_parameters="true",
+        dependency_resolution="none",
+        remote_metadata="false",
+        remote_container_handling="false",
+        url=PARAMETER_SPECIFICATION_IGNORED,
+        private_token=PARAMETER_SPECIFICATION_IGNORED,
+    )
+
+    def __init__(self, app: "GalaxyManagerApplication", nworkers: int, **kwds: Any) -> None:
+        # PulsarJobRunner passes its own param specs and would reject these; it also
+        # debug-logs what's left, and an inline token_map holds tokens.
+        tapis_kwds = {name: kwds.pop(name) for name in list(kwds) if name in TAPIS_PARAM_SPECS}
+        super().__init__(app, nworkers, **kwds)
+        self.tapis_params = RunnerParams(specs=TAPIS_PARAM_SPECS, params=tapis_kwds)
+        params = self.tapis_params
+        if params["tapis_client"] == "http" and not params["tapis_base_url"]:
+            raise ValueError("The Tapis Pulsar runner requires 'tapis_base_url'")
+        self._token_source = self._build_token_source()
+        # Looks up each user's scratch root when no jobs_directory is configured.
+        self.scratch_resolver: ScratchResolver | None = None
+
+    def _build_token_source(self) -> TapisTokenSource | None:
+        """The configured token source, or ``None`` for OIDC, which is built per job."""
+        params = self.tapis_params
+        kind = params["token_source"]
+        if kind == "static":
+            if not params["token_map"]:
+                raise ValueError("token_source 'static' requires 'token_map'")
+            return StaticMapTokenSource(_load_token_map(params["token_map"]), user_key=params["token_map_user_key"])
+        if kind == "oidc":
+            if not params["tapis_tenant"]:
+                raise ValueError("token_source 'oidc' requires 'tapis_tenant'")
+            return None
+        raise NotImplementedError(f"token_source {kind!r} is not implemented yet")
+
+    def _init_client_manager(self) -> None:
+        # PulsarJobRunner.shutdown() reads this; nothing runs Pulsar in Galaxy here.
+        self.pulsar_app = None
+        params = self.tapis_params
+        if params["tapis_client"] != "http":
+            raise NotImplementedError(f"tapis_client {params['tapis_client']!r} is not implemented yet")
+        tapis_client = TapisClient(params["tapis_base_url"], params["tapis_tenant"] or "")
+        self.client_manager = TapisPulsarClientManager(tapis_client)
+
+    def _user_token(self, job: model.Job) -> UserTapisToken:
+        user = job.user
+        if self._token_source is not None:
+            return self._token_source.get_user_token(user)
+        authnz_manager = getattr(self.app, "authnz_manager", None)
+        if authnz_manager is None:
+            raise RuntimeError("token_source 'oidc' needs OIDC enabled in this Galaxy (enable_oidc)")
+        # A runner thread has no web transaction; the refresh gets the native Tapis runner's stand-in.
+        trans = SimpleNamespace(app=self.app, sa_session=self.sa_session, user=user)
+        source = OIDCTokenSource(
+            trans, authnz_manager, provider=self.tapis_params["oidc_provider"], tenant=self.tapis_params["tapis_tenant"]
+        )
+        return source.get_user_token(user)
+
+    def _tapis_identity(self, job: model.Job) -> TapisIdentity:
+        """Who the job runs as and where its Pulsar directories live; never stored anywhere."""
+        user_token = self._user_token(job)
+        jobs_directory = self.tapis_params["jobs_directory"]
+        if not jobs_directory:
+            if self.scratch_resolver is None:
+                raise TapisTokenError(
+                    SCRATCH_UNRESOLVED, "no jobs_directory configured and no scratch resolver to find one"
+                )
+            scratch = self.scratch_resolver.resolve(user_token.tapis_username, user_token)
+            jobs_directory = posixpath.join(scratch, self.tapis_params["jobs_subdir"])
+        return TapisIdentity(
+            username=user_token.tapis_username, token=user_token.access_token, jobs_directory=jobs_directory
+        )
+
+    def _client_params(self, job_destination_params: dict[str, Any]) -> dict[str, Any]:
+        params = dict(job_destination_params.items())
+        for runner_key, client_key in _CLIENT_DEFAULTS.items():
+            value = self.tapis_params[runner_key]
+            if value and not params.get(client_key):
+                params[client_key] = value
+        return params
+
+    def get_client(
+        self,
+        job_destination_params: dict[str, Any],
+        job_id: int | str,
+        env: list[Any] | None = None,
+        external_id: str | None = None,
+        *,
+        identity: TapisIdentity | None = None,
+    ) -> TapisPulsarJobClient:
+        # No job files or token endpoints: they carry Galaxy job keys, and everything moves through Tapis.
+        if identity is None:
+            raise ValueError("A Tapis Pulsar client needs the job owner's Tapis identity")
+        get_client_kwds: dict[str, Any] = dict(identity=identity, env=env or [])
+        if external_id:
+            get_client_kwds["external_id"] = str(external_id)
+        client_manager: TapisPulsarClientManager = self.client_manager
+        return client_manager.get_client(self._client_params(job_destination_params), str(job_id), **get_client_kwds)
+
+    def get_client_from_wrapper(self, job_wrapper: "MinimalJobWrapper") -> TapisPulsarJobClient:
+        job = job_wrapper.get_job()
+        params = job_wrapper.job_destination.params.copy()
+        params["resubmission_count"] = job.resubmission_count
+        if user := job.user:
+            for key, value in params.items():
+                if value and isinstance(value, str):
+                    params[key] = model.User.expand_user_properties(user, value)
+        env = job_wrapper.job_destination.env.copy()
+        return self.get_client(params, job_wrapper.job_id, env, identity=self._tapis_identity(job))
+
+    def get_client_from_state(self, job_state: AsynchronousJobState) -> TapisPulsarJobClient:
+        job_wrapper = job_state.job_wrapper
+        job = job_wrapper.get_job()
+        try:
+            identity = self._tapis_identity(job)
+        except (TapisTokenError, TapisTransientError) as exc:
+            # Polling treats anything but a transport error as the job being over; a
+            # token refresh or scratch lookup can recover, so keep watching instead.
+            raise PulsarClientTransportError(transport_message=str(exc)) from exc
+        try:
+            return self.get_client(
+                job_state.job_destination.params,
+                job_wrapper.job_id,
+                external_id=job.get_job_runner_external_id(),
+                identity=identity,
+            )
+        except ValueError:
+            # Polling finishes the job on this silently, so say why here.
+            log.exception("(%s) Tapis Pulsar destination is misconfigured", job_wrapper.job_id)
+            raise
+
+    def _update_job_state_for_status(
+        self,
+        job_state: AsynchronousJobState,
+        pulsar_status: str | None,
+        full_status: dict[str, Any] | None = None,
+    ) -> AsynchronousJobState | None:
+        # A stopped job is cancelled outside the poll's try, and anything raised there
+        # stops the monitor checking every job after this one.
+        try:
+            return super()._update_job_state_for_status(job_state, pulsar_status, full_status=full_status)
+        except PulsarClientTransportError as exc:
+            log.error("(%s) Communication error with Tapis stopping job, will retry: %s", job_state.job_id, exc)
+            return job_state
+        except TapisApiError as exc:
+            log.warning("(%s) Tapis would not cancel stopped job, finishing it: %s", job_state.job_id, exc)
+            self.mark_as_finished(job_state)
+            return None
+
+    def stop_job(self, job_wrapper: "MinimalJobWrapper") -> None:
+        job = job_wrapper.get_job()
+        external_id = job.job_runner_external_id
+        if not external_id:
+            return
+        if job.get_external_output_metadata():
+            # The Tapis job is over; Galaxy's metadata step is local and records no PID to stop.
+            return
+        try:
+            client = self.get_client(
+                job.destination_params or {}, job.id, external_id=external_id, identity=self._tapis_identity(job)
+            )
+            client.kill()
+        except Exception:
+            # fail_job stops a job before failing it, and that is often one Tapis already ended.
+            log.warning("(%s) Could not cancel Tapis job %s", job.id, external_id, exc_info=True)

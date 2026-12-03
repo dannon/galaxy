@@ -1,0 +1,545 @@
+"""The Pulsar runner over Tapis: params, per-user identity, and the paths that build clients."""
+
+import json
+import logging
+import queue
+from types import SimpleNamespace
+from typing import (
+    Any,
+    cast,
+)
+
+import pytest
+from pulsar.client.exceptions import PulsarClientTransportError
+
+from galaxy import model
+from galaxy.jobs.job_destination import JobDestination
+from galaxy.jobs.runners import (
+    pulsar as pulsar_runner,
+    pulsar_tapis as pulsar_tapis_runner,
+)
+from galaxy.jobs.runners.pulsar import PARAMETER_SPECIFICATION_IGNORED
+from galaxy.jobs.runners.pulsar_tapis import PulsarTapisJobRunner
+from galaxy.jobs.runners.util.tapis.client import (
+    TapisApiError,
+    TapisClient,
+    TapisTransientError,
+)
+from galaxy.jobs.runners.util.tapis.pulsar_client import (
+    TapisPulsarClientManager,
+    TapisPulsarJobClient,
+)
+from galaxy.jobs.runners.util.tapis.tokens import (
+    StaticMapTokenSource,
+    TapisTokenError,
+    UserTapisToken,
+)
+
+TOKEN = "SENTINEL_TOKEN_9b7c"
+USERNAME = "alice"
+EMAIL = "alice@example.org"
+GALAXY_JOB_ID = 7
+TAPIS_UUID = "0b1e5d6c-1111-2222-3333-444455556666-007"
+JOBS_DIRECTORY = "/scratch/07/alice/galaxy/pulsar"
+SCRATCH = "/scratch/07/alice"
+SYSTEM = "dbaker-ls6"
+VENV = "/work/02231/dbaker/ls6/galaxy-pulsar/venv-0.16.2"
+
+RUNNER_PARAMS = dict(
+    tapis_base_url="https://cfde.tapis.io",
+    tapis_tenant="cfde",
+    token_source="static",
+    token_map=json.dumps({EMAIL: {"access_token": "unused", "tapis_username": USERNAME}}),
+    exec_system_id=SYSTEM,
+    generic_app_id="dbaker-galaxy-runner-test",
+    generic_app_version="0.1",
+    pulsar_venv=VENV,
+    jobs_directory=JOBS_DIRECTORY,
+    jobs_subdir="galaxy/pulsar",
+    scratch_cache_path="/tmp/scratch-cache.json",
+    tapis_client="http",
+)
+
+
+class FakeTokenSource:
+    def __init__(self, error: Exception | None = None):
+        self.error = error
+        self.users: list[Any] = []
+
+    def get_user_token(self, user):
+        self.users.append(user)
+        if self.error:
+            raise self.error
+        return UserTapisToken(access_token=TOKEN, tapis_username=USERNAME)
+
+
+class FakeResolver:
+    def __init__(self, error: Exception | None = None):
+        self.error = error
+        self.calls: list[tuple[str, UserTapisToken]] = []
+
+    def resolve(self, tapis_username, token):
+        self.calls.append((tapis_username, token))
+        if self.error:
+            raise self.error
+        return SCRATCH
+
+
+class FakeTapisClient:
+    """Just the Tapis calls polling, failing and stopping a job make."""
+
+    def __init__(self, status="RUNNING", cancel_error: Exception | None = None):
+        self.status = status
+        self.cancel_error = cancel_error
+        self.calls: list[tuple[Any, ...]] = []
+        self.tokens: set[str] = set()
+
+    def _record(self, token, *call):
+        self.tokens.add(token)
+        self.calls.append(call)
+
+    def get_status(self, uuid, *, token):
+        self._record(token, "get_status", uuid)
+        return {"status": self.status}
+
+    def get_job(self, uuid, *, token):
+        self._record(token, "get_job", uuid)
+        return {"lastMessage": "the scheduler reported NODE_FAIL"}
+
+    def files_download(self, system_id, path, *, token):
+        self._record(token, "download", path)
+        raise TapisApiError(404, "file not found")
+
+    def cancel_job(self, uuid, *, token):
+        self._record(token, "cancel", uuid)
+        if self.cancel_error:
+            raise self.cancel_error
+
+
+def _app():
+    return SimpleNamespace(
+        config=SimpleNamespace(
+            redact_email_in_job_name=True,
+            galaxy_infrastructure_url="http://galaxy.example",
+            metadata_strategy="directory",
+        ),
+        model=SimpleNamespace(context=None),
+    )
+
+
+def _runner(tapis=None, token_source=None, resolver=None, **overrides):
+    params = {**RUNNER_PARAMS, **overrides}
+    params = {key: value for key, value in params.items() if value is not None}
+    runner: Any = PulsarTapisJobRunner(_app(), 1, **params)
+    runner._token_source = token_source or FakeTokenSource()
+    runner.scratch_resolver = resolver
+    runner.client_manager = TapisPulsarClientManager(cast(Any, tapis or FakeTapisClient()))
+    runner.work_queue = queue.Queue()
+    return runner
+
+
+class FakeJobWrapper:
+    def __init__(self, tmp_path, destination_params=None, state=model.Job.states.RUNNING):
+        self.job_id = GALAXY_JOB_ID
+        self.state = state
+        self.working_directory = str(tmp_path)
+        self.job_destination = JobDestination(
+            id="tapis", runner="pulsar_tapis", params=dict(destination_params or {}), env=[]
+        )
+        user = model.User(email=EMAIL)
+        self.job = SimpleNamespace(
+            id=GALAXY_JOB_ID,
+            user=user,
+            state=state,
+            finished=False,
+            resubmission_count=0,
+            job_runner_external_id=TAPIS_UUID,
+            destination_params=dict(destination_params or {}),
+            get_external_output_metadata=lambda: [],
+        )
+        self.job.get_job_runner_external_id = lambda: self.job.job_runner_external_id
+        self.fail_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def get_job(self):
+        return self.job
+
+    def get_state(self):
+        return self.state
+
+    def get_id_tag(self):
+        return str(self.job_id)
+
+    def reclaim_ownership(self):
+        pass
+
+    def fail(self, *args, **kwds):
+        self.fail_calls.append((args, kwds))
+
+
+def _job_state(job_wrapper):
+    return SimpleNamespace(
+        job_id=TAPIS_UUID,
+        job_wrapper=job_wrapper,
+        job_destination=job_wrapper.job_destination,
+        runner_state=None,
+        runner_state_handled=False,
+        stop_job=True,
+        running=True,
+    )
+
+
+def _finished(runner):
+    finished: list[Any] = []
+    runner.mark_as_finished = finished.append
+    return finished
+
+
+def test_destination_defaults():
+    assert PulsarTapisJobRunner.destination_defaults == {
+        "default_file_action": "transfer",
+        "rewrite_parameters": "true",
+        "dependency_resolution": "none",
+        "remote_metadata": "false",
+        "remote_container_handling": "false",
+        "url": PARAMETER_SPECIFICATION_IGNORED,
+        "private_token": PARAMETER_SPECIFICATION_IGNORED,
+    }
+    assert PulsarTapisJobRunner.runner_name == "PulsarTapisRunner"
+    assert PulsarTapisJobRunner.use_mq is False
+    assert PulsarTapisJobRunner.poll is True
+
+
+def test_runner_params_accepted():
+    runner = PulsarTapisJobRunner(_app(), 1, **RUNNER_PARAMS)
+    assert isinstance(runner._token_source, StaticMapTokenSource)
+    runner._init_client_manager()
+    assert runner.pulsar_app is None
+    assert isinstance(runner.client_manager, TapisPulsarClientManager)
+    tapis = runner.client_manager.tapis_client
+    assert isinstance(tapis, TapisClient)
+    assert tapis.base_url == "https://cfde.tapis.io"
+    assert tapis.tenant == "cfde"
+    assert runner.scratch_resolver is None
+
+
+def test_runner_params_still_reject_unknown_params():
+    with pytest.raises(Exception, match="bogus_param"):
+        PulsarTapisJobRunner(_app(), 1, bogus_param="x", **RUNNER_PARAMS)
+
+
+@pytest.mark.parametrize("name,value", [("tapis_client", "carrier-pigeon"), ("token_source", "guess")])
+def test_runner_params_are_validated(name, value):
+    with pytest.raises(Exception, match=name):
+        PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, name: value})
+
+
+def test_local_client_and_fake_token_source_are_declared_but_not_built():
+    with pytest.raises(NotImplementedError):
+        PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, "token_source": "fake"})
+    runner = PulsarTapisJobRunner(_app(), 1, **{**RUNNER_PARAMS, "tapis_client": "local"})
+    with pytest.raises(NotImplementedError):
+        runner._init_client_manager()
+
+
+def test_runner_params_never_logged(caplog):
+    with caplog.at_level(logging.DEBUG):
+        PulsarTapisJobRunner(
+            _app(),
+            1,
+            **{**RUNNER_PARAMS, "token_map": json.dumps({EMAIL: {"access_token": TOKEN, "tapis_username": USERNAME}})},
+        )
+    assert TOKEN not in caplog.text
+
+
+class RecordingOIDCTokenSource:
+    built: list[tuple[Any, ...]] = []
+
+    def __init__(self, trans, authnz_manager, *, provider, tenant):
+        self.built.append((trans, authnz_manager, provider, tenant))
+
+    def get_user_token(self, user):
+        return UserTapisToken(access_token=TOKEN, tapis_username=USERNAME)
+
+
+def test_oidc_token_source_is_built_per_job(tmp_path, monkeypatch):
+    monkeypatch.setattr(pulsar_tapis_runner, "OIDCTokenSource", RecordingOIDCTokenSource)
+    monkeypatch.setattr(RecordingOIDCTokenSource, "built", [])
+    params = {**RUNNER_PARAMS, "token_source": "oidc", "oidc_provider": "cfde-tapis"}
+    del params["token_map"]
+    runner: Any = PulsarTapisJobRunner(_app(), 1, **params)
+    runner.app.authnz_manager = authnz_manager = object()
+    runner.client_manager = TapisPulsarClientManager(cast(Any, FakeTapisClient()))
+    job_wrapper = FakeJobWrapper(tmp_path)
+
+    client = runner.get_client_from_wrapper(job_wrapper)
+
+    assert client._identity.token == TOKEN
+    ((trans, manager, provider, tenant),) = RecordingOIDCTokenSource.built
+    assert trans.user is job_wrapper.job.user
+    assert manager is authnz_manager
+    assert (provider, tenant) == ("cfde-tapis", "cfde")
+
+
+def test_oidc_token_source_needs_a_tenant_and_oidc(tmp_path):
+    params = {**RUNNER_PARAMS, "token_source": "oidc"}
+    with pytest.raises(ValueError, match="tapis_tenant"):
+        PulsarTapisJobRunner(_app(), 1, **{**params, "tapis_tenant": ""})
+    runner: Any = PulsarTapisJobRunner(_app(), 1, **params)
+    with pytest.raises(RuntimeError, match="enable_oidc"):
+        runner.get_client_from_wrapper(FakeJobWrapper(tmp_path))
+
+
+def test_client_gets_identity_and_jobs_directory(tmp_path):
+    destination = {"tapis_job_params": {"maxMinutes": 10}}
+    job_wrapper = FakeJobWrapper(tmp_path, destination)
+    tokens = FakeTokenSource()
+    runner = _runner(token_source=tokens)
+
+    client = runner.get_client_from_wrapper(job_wrapper)
+
+    assert isinstance(client, TapisPulsarJobClient)
+    assert client._identity.token == TOKEN
+    assert client._identity.username == USERNAME
+    assert client._identity.jobs_directory == JOBS_DIRECTORY
+    assert client.destination_params["jobs_directory"] == JOBS_DIRECTORY
+    assert str(client.job_directory.path) == f"{JOBS_DIRECTORY}/{GALAXY_JOB_ID}"
+    assert client.exec_system_id == SYSTEM
+    assert client.app_id == "dbaker-galaxy-runner-test"
+    assert client.app_version == "0.1"
+    assert client.pulsar_venv == VENV
+    assert client.tapis_job_params == {"maxMinutes": 10}
+    assert client.resubmission_count == 0
+    assert tokens.users == [job_wrapper.job.user]
+    # The persisted destination is left alone.
+    assert job_wrapper.job_destination.params == destination
+
+
+def test_destination_params_override_runner_defaults(tmp_path):
+    job_wrapper = FakeJobWrapper(tmp_path, {"exec_system_id": "other-system", "app_version": "0.2"})
+    client = _runner().get_client_from_wrapper(job_wrapper)
+    assert client.exec_system_id == "other-system"
+    assert client.app_version == "0.2"
+    assert client.app_id == "dbaker-galaxy-runner-test"
+
+
+def test_jobs_directory_comes_from_the_scratch_resolver(tmp_path):
+    resolver = FakeResolver()
+    runner = _runner(resolver=resolver, jobs_directory=None)
+
+    client = runner.get_client_from_wrapper(FakeJobWrapper(tmp_path))
+
+    assert client._identity.jobs_directory == f"{SCRATCH}/galaxy/pulsar"
+    ((username, token),) = resolver.calls
+    assert username == USERNAME
+    assert isinstance(token, UserTapisToken)
+    assert token.access_token == TOKEN
+
+
+def test_explicit_jobs_directory_skips_the_resolver(tmp_path):
+    resolver = FakeResolver()
+    client = _runner(resolver=resolver).get_client_from_wrapper(FakeJobWrapper(tmp_path))
+    assert client._identity.jobs_directory == JOBS_DIRECTORY
+    assert resolver.calls == []
+
+
+def test_no_jobs_directory_and_no_resolver_is_a_token_error(tmp_path):
+    runner = _runner(jobs_directory=None)
+    with pytest.raises(TapisTokenError, match="scratch_unresolved"):
+        runner.get_client_from_wrapper(FakeJobWrapper(tmp_path))
+
+
+def test_get_client_requires_identity():
+    with pytest.raises(ValueError, match="identity"):
+        _runner().get_client({}, GALAXY_JOB_ID)
+
+
+def test_identity_never_persisted(tmp_path, monkeypatch):
+    original = {"tapis_job_params": {"maxMinutes": 10}}
+    job_wrapper: Any = FakeJobWrapper(tmp_path, original)
+    job_wrapper.remote_command_line = None
+    job_wrapper.extra_filenames = []
+    job_wrapper.guest_ports = []
+    job_wrapper.app = _app()
+    job_wrapper.environment_variables = []
+    job_wrapper.tool_working_directory = str(tmp_path / "working")
+    job_wrapper.job_io = SimpleNamespace(get_input_paths=lambda materialized: [])
+    job_wrapper.tool = SimpleNamespace(job_directory_files=[], required_files=None, tool_dir=None, old_id=None)
+    persisted = []
+    job_wrapper.set_job_destination = lambda destination, external_id=None, flush=True, job=None: persisted.append(
+        (destination, external_id)
+    )
+    runner = _runner()
+    submitted = []
+
+    def prepare_job(job_wrapper, job_destination):
+        client = runner.get_client_from_wrapper(job_wrapper)
+        # As PulsarJobRunner.__prepare_job does in rewrite_parameters mode.
+        client.destination_params["rewrite_parameters"] = True
+        return "echo hi", client, {"pulsar_version": "0.16.2"}, None, None, None
+
+    def submit_job(client, client_job_description, remote_job_config):
+        submitted.append(client)
+        return TAPIS_UUID
+
+    runner._PulsarJobRunner__prepare_job = prepare_job
+    runner._PulsarJobRunner__client_outputs = lambda client, job_wrapper, version: None
+    monkeypatch.setattr(pulsar_runner, "pulsar_submit_job", submit_job)
+
+    runner.queue_job(job_wrapper)
+
+    assert job_wrapper.fail_calls == []
+    assert len(submitted) == 1 and submitted[0]._identity.token == TOKEN
+    ((destination, external_id),) = persisted
+    assert external_id == TAPIS_UUID
+    assert destination is job_wrapper.job_destination
+    assert TOKEN not in repr(destination.params)
+    # Only what the destination declared, plus the runner's destination defaults.
+    assert set(destination.params) == set(original) | {
+        "default_file_action",
+        "rewrite_parameters",
+        "dependency_resolution",
+        "remote_metadata",
+        "remote_container_handling",
+    }
+    assert destination.params["rewrite_parameters"] == "true"
+    assert runner.monitor_queue.get_nowait().job_id == TAPIS_UUID
+
+
+def test_client_from_state_uses_external_id(tmp_path):
+    job_wrapper = FakeJobWrapper(tmp_path, {"tapis_job_params": {}})
+    tapis = FakeTapisClient(status="RUNNING")
+    runner = _runner(tapis=tapis)
+    job_state = _job_state(job_wrapper)
+
+    client = runner.get_client_from_state(job_state)
+
+    assert client.external_id == TAPIS_UUID
+    assert client.job_id == str(GALAXY_JOB_ID)
+    assert client._identity.token == TOKEN
+    assert client.get_status() == "running"
+    assert tapis.calls == [("get_status", TAPIS_UUID)]
+    assert tapis.tokens == {TOKEN}
+    assert job_state.job_destination.params == {"tapis_job_params": {}}
+
+
+@pytest.mark.parametrize(
+    "token_error,resolver_error",
+    [
+        (TapisTokenError(TapisTokenError.REFRESH_FAILED, "token refresh raised: boom"), None),
+        (TapisTransientError(503, "service unavailable"), None),
+        (None, TapisTokenError("scratch_unresolved", "probe job failed")),
+        (None, TapisTransientError(0, "connection reset")),
+    ],
+    ids=["token", "token-transient", "resolver", "resolver-transient"],
+)
+def test_client_from_state_token_error_is_transport_error(tmp_path, token_error, resolver_error):
+    runner = _runner(
+        token_source=FakeTokenSource(token_error), resolver=FakeResolver(resolver_error), jobs_directory=None
+    )
+    job_state = _job_state(FakeJobWrapper(tmp_path))
+    with pytest.raises(PulsarClientTransportError):
+        runner.get_client_from_state(job_state)
+
+    # So the poll keeps watching the job instead of finishing it.
+    finished = _finished(runner)
+    assert runner.check_watched_item_state(job_state) is job_state
+    assert finished == []
+
+
+def test_client_from_state_config_error_is_logged_and_finishes(tmp_path, caplog):
+    runner = _runner(exec_system_id=None)
+    job_state = _job_state(FakeJobWrapper(tmp_path))
+    finished = _finished(runner)
+    with caplog.at_level(logging.ERROR):
+        assert runner.check_watched_item_state(job_state) is None
+    assert finished == [job_state]
+    assert "exec_system_id" in caplog.text
+    assert TOKEN not in caplog.text
+
+
+def test_stop_job_builds_client_with_identity(tmp_path):
+    destination: dict[str, Any] = {"tapis_job_params": {}}
+    job_wrapper = FakeJobWrapper(tmp_path, destination)
+    tapis = FakeTapisClient()
+    runner = _runner(tapis=tapis)
+
+    runner.stop_job(job_wrapper)
+
+    assert tapis.calls == [("cancel", TAPIS_UUID)]
+    assert tapis.tokens == {TOKEN}
+    assert job_wrapper.job.destination_params == destination
+
+
+def test_stop_job_without_external_id_does_nothing(tmp_path):
+    job_wrapper = FakeJobWrapper(tmp_path)
+    job_wrapper.job.job_runner_external_id = None
+    tokens = FakeTokenSource()
+    tapis = FakeTapisClient()
+    _runner(tapis=tapis, token_source=tokens).stop_job(job_wrapper)
+    assert tapis.calls == [] and tokens.users == []
+
+
+@pytest.mark.parametrize(
+    "token_error,cancel_error",
+    [
+        (TapisTokenError(TapisTokenError.NO_LINKED_IDENTITY, "no Tapis identity"), None),
+        (None, TapisApiError(400, "job is already in a terminal state")),
+        (None, TapisTransientError(503, "service unavailable")),
+    ],
+    ids=["token", "terminal", "transient"],
+)
+def test_stop_job_failures_are_logged_not_raised(tmp_path, caplog, token_error, cancel_error):
+    runner = _runner(tapis=FakeTapisClient(cancel_error=cancel_error), token_source=FakeTokenSource(token_error))
+    with caplog.at_level(logging.WARNING):
+        runner.stop_job(FakeJobWrapper(tmp_path))
+    assert TAPIS_UUID in caplog.text
+    assert TOKEN not in caplog.text
+
+
+def test_fail_job_after_failed_status_does_not_raise(tmp_path):
+    # Tapis refuses to cancel the job fail_job stops first, since it already ended.
+    tapis = FakeTapisClient(status="FAILED", cancel_error=TapisApiError(400, "job is already in a terminal state"))
+    runner = _runner(tapis=tapis)
+    finished = _finished(runner)
+    job_wrapper = FakeJobWrapper(tmp_path)
+    job_state = _job_state(job_wrapper)
+
+    assert runner.check_watched_item_state(job_state) is None
+
+    ((args, kwds),) = job_wrapper.fail_calls
+    assert args[0].startswith("Tapis job FAILED without a Pulsar status file")
+    assert kwds["exit_code"] == 1
+    assert ("cancel", TAPIS_UUID) in tapis.calls
+    assert finished == []
+
+
+@pytest.mark.parametrize("status", ["FAILED", "RUNNING"])
+def test_stopped_job_tapis_will_not_cancel_is_finished(tmp_path, status):
+    tapis = FakeTapisClient(status=status, cancel_error=TapisApiError(400, "job is already in a terminal state"))
+    runner = _runner(tapis=tapis)
+    finished = _finished(runner)
+    job_state = _job_state(FakeJobWrapper(tmp_path, state=model.Job.states.STOPPED))
+
+    assert runner.check_watched_item_state(job_state) is None
+    assert finished == [job_state]
+
+
+def test_stopped_job_cancel_transient_error_keeps_watching(tmp_path):
+    tapis = FakeTapisClient(status="RUNNING", cancel_error=TapisTransientError(503, "service unavailable"))
+    runner = _runner(tapis=tapis)
+    finished = _finished(runner)
+    job_state = _job_state(FakeJobWrapper(tmp_path, state=model.Job.states.STOPPED))
+
+    assert runner.check_watched_item_state(job_state) is job_state
+    assert finished == []
+
+
+def test_stopped_job_is_cancelled_and_finished(tmp_path):
+    tapis = FakeTapisClient(status="RUNNING")
+    runner = _runner(tapis=tapis)
+    finished = _finished(runner)
+    job_state = _job_state(FakeJobWrapper(tmp_path, state=model.Job.states.STOPPED))
+
+    assert runner.check_watched_item_state(job_state) is None
+    assert ("cancel", TAPIS_UUID) in tapis.calls
+    assert finished == [job_state]
