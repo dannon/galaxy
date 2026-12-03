@@ -1685,3 +1685,38 @@ def test_far_side_stopping_short_with_file_listings_keeps_its_reason(tmp_path):
     ((message, full_status),) = staged
     assert "'preprocessing'" in message
     assert "JSONDecodeError: Unterminated string" in full_status["stderr"]
+
+
+def test_cancel_retry_never_cancels_a_later_attempt(tmp_path):
+    tapis = FakeTapisClient(cancel_error=TapisTransientError(503, "service unavailable"))
+    runner, clock = _polling_runner(tapis)
+    job_wrapper = FakeJobWrapper(tmp_path, state=model.Job.states.DELETED)
+    runner.stop_job(job_wrapper)
+
+    # fail_job stops a job before its resubmit rules run; the next attempt has its own Tapis job.
+    job_wrapper.job.job_runner_external_id = ORPHAN_UUID
+    tapis.cancel_error = None
+    clock.now += 30
+    runner.check_watched_items()
+
+    assert _cancel_calls(tapis) == [("cancel", TAPIS_UUID), ("cancel", TAPIS_UUID)]
+
+
+def test_cancel_retry_error_does_not_stop_polling(tmp_path, caplog):
+    tapis = FakeTapisClient(cancel_error=TapisTransientError(503, "service unavailable"))
+    runner, clock = _polling_runner(tapis)
+    job_wrapper = FakeJobWrapper(tmp_path, state=model.Job.states.DELETED)
+    runner.stop_job(job_wrapper)
+    watched = _job_state(FakeJobWrapper(tmp_path))
+    watched.job_wrapper.job_id = GALAXY_JOB_ID + 1
+    runner.watched = [watched]
+
+    def broken_get_job():
+        raise RuntimeError("database went away")
+
+    job_wrapper.get_job = broken_get_job  # type: ignore[method-assign]
+    clock.now += 30
+    with caplog.at_level(logging.ERROR):
+        runner.check_watched_items()
+    assert len(_status_calls(tapis)) == 1
+    assert "database went away" in caplog.text
