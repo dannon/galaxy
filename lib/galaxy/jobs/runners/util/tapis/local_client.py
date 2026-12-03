@@ -151,6 +151,13 @@ class LocalTapisClient:
         if process is not None:
             _kill_tree(process.pid)
 
+    # -- systems ---------------------------------------------------------
+
+    def get_system(self, system_id: str, *, token: str) -> dict[str, Any]:
+        self._check_token(token)
+        # Only the fields the per-user check reads; jobs here run as whoever runs Galaxy.
+        return {"id": system_id, "effectiveUserId": "${apiUserId}", "isDynamicEffectiveUser": True}
+
     # -- files -----------------------------------------------------------
 
     def files_mkdir(self, system_id: str, path: str, *, token: str) -> None:

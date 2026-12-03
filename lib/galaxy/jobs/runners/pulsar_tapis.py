@@ -36,6 +36,11 @@ from galaxy.jobs.runners.util.tapis.pulsar_client import (
     TapisPulsarClientManager,
     TapisPulsarJobClient,
 )
+from galaxy.jobs.runners.util.tapis.systems import (
+    PER_USER_SYSTEM_FAILURE,
+    PerUserSystemError,
+    require_per_user_system,
+)
 from galaxy.jobs.runners.util.tapis.tokens import (
     load_token_map,
     OIDCTokenSource,
@@ -129,6 +134,8 @@ class PulsarTapisJobRunner(PulsarJobRunner):
         self._token_source = self._build_token_source()
         # Looks up each user's scratch root when no jobs_directory is configured.
         self.scratch_resolver: ScratchResolver | None = None
+        # Exec systems already confirmed to run jobs as the submitting user.
+        self._per_user_systems: set[str] = set()
 
     def _build_token_source(self) -> TapisTokenSource | None:
         """The configured token source, or ``None`` for OIDC, which is built per job."""
@@ -198,12 +205,21 @@ class PulsarTapisJobRunner(PulsarJobRunner):
     def queue_job(self, job_wrapper: "MinimalJobWrapper") -> None:
         job = job_wrapper.get_job()
         try:
-            self._tapis_identity(job)
+            identity = self._tapis_identity(job)
         except TapisTokenError as exc:
             # PulsarJobRunner would fail this as a bare "Job failed"; the user can act on the reason.
             log.info("(%s) Tapis token unavailable: %s", job_wrapper.job_id, exc)
             job_wrapper.fail(str(exc))
             return
+        exec_system_id = self._client_params(job_wrapper.job_destination.params).get("exec_system_id")
+        if exec_system_id and exec_system_id not in self._per_user_systems:
+            try:
+                require_per_user_system(self.client_manager.tapis_client, exec_system_id, identity.token)
+            except PerUserSystemError as exc:
+                log.error("(%s) %s", job_wrapper.job_id, exc)
+                job_wrapper.fail(PER_USER_SYSTEM_FAILURE)
+                return
+            self._per_user_systems.add(exec_system_id)
         super().queue_job(job_wrapper)
 
     def _client_params(self, job_destination_params: dict[str, Any]) -> dict[str, Any]:

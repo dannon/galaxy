@@ -6,6 +6,11 @@ from typing import (
 )
 
 API_USER_ID = "${apiUserId}"
+# What the user sees; the system's details go to the log, for the administrator.
+PER_USER_SYSTEM_FAILURE = (
+    "This Galaxy's Tapis destination is misconfigured and cannot run jobs under your "
+    "TACC account. Please contact the Galaxy administrator."
+)
 
 
 class PerUserSystemError(RuntimeError):

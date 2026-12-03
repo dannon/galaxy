@@ -79,6 +79,7 @@ from galaxy.jobs.runners.util.tapis.states import (
     TerminalRoute,
 )
 from galaxy.jobs.runners.util.tapis.systems import (
+    PER_USER_SYSTEM_FAILURE,
     PerUserSystemError,
     require_per_user_system,
 )
@@ -931,10 +932,7 @@ class TapisJobRunner(AsynchronousJobRunner[TapisJobState]):
                 self._require_per_user_systems(user_token)
             except PerUserSystemError as exc:
                 log.error("(%s) %s", id_tag, exc)
-                job_wrapper.fail(
-                    "This Galaxy's Tapis destination is misconfigured and cannot run jobs under your "
-                    "TACC account. Please contact the Galaxy administrator."
-                )
+                job_wrapper.fail(PER_USER_SYSTEM_FAILURE)
                 self._release_grants_safe(manifest, job_wrapper)
                 return
 
