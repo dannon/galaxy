@@ -73,6 +73,9 @@ runners:
         # Each user's job directories go under $SCRATCH/<jobs_subdir>; set
         # jobs_directory instead to put every user's under one fixed path.
         jobs_subdir: galaxy/pulsar
+        # Seconds between Tapis status checks for each job (default 30,
+        # minimum 5). Every check is a Jobs API call as the job's owner.
+        tapis_status_poll_interval: 30
 ```
 
 A destination that runs tools in Apptainer containers of their biocontainers
@@ -112,3 +115,9 @@ check them.
 
 Interactive tools aren't supported on this runner. Galaxy stops them with
 `stop_without_failing`, and a job stopped that way collects no outputs.
+
+The runner stores `outputs_to_working_directory: false` in each job's
+destination params. Galaxy merges a job's earlier destination params into its
+resubmit target, so a `resubmit` that sends a job to another runner carries
+that value along. Set `outputs_to_working_directory` explicitly on such a
+target if it needs something else.
