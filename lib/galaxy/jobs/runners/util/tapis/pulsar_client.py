@@ -364,7 +364,14 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
             self.exec_system_id, posixpath.join(control_dir, STATUS_SCRIPT_FILE), STATUS_SCRIPT_PATH, token=token
         )
 
-        response = self._tapis.submit_job(self._submit_request(control_dir, wrapper_path), token=token)
+        try:
+            response = self._tapis.submit_job(self._submit_request(control_dir, wrapper_path), token=token)
+        except TapisTransientError as exc:
+            accepted = self._submission_that_got_through()
+            if accepted is None:
+                raise exc
+            log.warning("Submitting Pulsar job %s failed (%s), but Tapis has job %s for it", self.job_id, exc, accepted)
+            return ExternalId(accepted)
         uuid = response.get("uuid") if isinstance(response, dict) else None
         if not uuid:
             raise TapisApiError(0, f"Tapis job submission for Galaxy job {self.job_id} returned no job uuid")
@@ -400,6 +407,28 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         # launch() writes this before it submits, so without it nothing was submitted.
         if self._download_control_file(LAUNCH_FILE) is None:
             return None
+        live = self._live_jobs_for_this_attempt()
+        if len(live) > 1:
+            raise AmbiguousSubmission(live)
+        return live[0] if live else None
+
+    def _submission_that_got_through(self) -> str | None:
+        """The Tapis job a submission whose response was lost created, if it can be found.
+
+        Best effort: Tapis may not have indexed the new job's tags yet, and one that
+        already ended isn't live, so a miss still fails the Galaxy job as before.
+        """
+        try:
+            live = self._live_jobs_for_this_attempt()
+        except Exception as exc:
+            log.warning("Could not check Tapis for a submission of Pulsar job %s: %s", self.job_id, exc)
+            return None
+        if len(live) > 1:
+            log.error("Tapis jobs %s were all launched for Pulsar job %s", ", ".join(live), self.job_id)
+            return None
+        return live[0] if live else None
+
+    def _live_jobs_for_this_attempt(self) -> list[str]:
         token = self._identity.token
         wanted_tags = set(self._submit_tags)
         live: list[str] = []
@@ -427,9 +456,7 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
                     job.get("tags"),
                     exec_dir,
                 )
-        if len(live) > 1:
-            raise AmbiguousSubmission(live)
-        return live[0] if live else None
+        return live
 
     @_transport_errors
     def kill(self) -> None:
