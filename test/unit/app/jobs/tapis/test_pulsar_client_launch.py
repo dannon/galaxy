@@ -141,6 +141,19 @@ def test_put_file_contents_and_mkdir_once_per_directory(tmp_path):
     ]
 
 
+def test_put_file_takes_pulsar_executable_flag(tmp_path):
+    # Pulsar 0.16.4's stager passes executable= on every put_file call.
+    script = tmp_path / "wrapper.sh"
+    script.write_bytes(b"#!/bin/sh\n")
+    tapis, client = _client()
+
+    client.put_file(str(script), "tool", action_type="transfer", executable=True)
+    client.put_file(str(tmp_path / "tool.xml"), "tool", contents=b"<tool/>", executable=False)
+
+    assert tapis.uploads[f"{JOB_DIR}/tool_files/wrapper.sh"] == b"#!/bin/sh\n"
+    assert tapis.uploads[f"{JOB_DIR}/tool_files/tool.xml"] == b"<tool/>"
+
+
 def test_launch_message_includes_touch_outputs():
     tapis, client = _client()
 
