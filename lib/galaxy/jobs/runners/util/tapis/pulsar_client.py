@@ -276,8 +276,10 @@ class TapisPulsarJobClient(BaseRemoteConfiguredJobClient):  # type: ignore[misc]
         name: str | None = None,
         contents: str | bytes | None = None,
         action_type: str = "transfer",
+        executable: bool = False,
     ) -> dict[str, str]:
         # action_type is ignored: on this transport every staged file goes through the Tapis Files API.
+        # So is executable: a Files upload doesn't carry mode bits, so staged tool scripts lose them.
         remote = self.job_directory.calculate_path(name or os.path.basename(path), input_type)
         self._ensure_directory(self._job_dir)
         # As the native stager does: don't count on a Files upload creating its parent.
