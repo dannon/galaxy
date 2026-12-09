@@ -61,7 +61,8 @@ class PulsarTapisLocalTestCase(integration_util.IntegrationTestCase):
             cls.jobs_directory = os.path.realpath(tempfile.mkdtemp(prefix="pulsar_tapis_local_"))
             cls.job_config_path = _render_job_config(cls.jobs_directory)
             config["job_config_file"] = cls.job_config_path
-        config["enable_celery_tasks"] = False
+        # Celery tasks stay enabled: user-defined and YAML tool tests are submitted to POST /api/jobs,
+        # which requires them.
         config["metadata_strategy"] = "directory"
         config["retry_metadata_internally"] = False
         config["cleanup_job"] = "never"
